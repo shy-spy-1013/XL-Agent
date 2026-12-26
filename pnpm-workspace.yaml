@@ -1,0 +1,13 @@
+packages:
+  - apps/xiaoling
+  - apps/friends
+  - packages/bundles/assistant
+  - packages/core-services/*
+  - xiaoling-web
+
+allowBuilds:
+  esbuild: true
+  '@google/genai': false
+  protobufjs: false
+minimumReleaseAgeExclude:
+  - fflate@0.8.4

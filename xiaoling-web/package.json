@@ -1,0 +1,39 @@
+{
+  "name": "@personal/xiaoling-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "watch": "vite build --watch",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@personal/assistant-notifications": "workspace:*",
+    "@personal/assistant-connectors": "workspace:*",
+    "@personal/assistant-channels": "workspace:*",
+    "@personal/assistant-daily": "workspace:*",
+    "@personal/assistant-schedule": "workspace:*",
+    "@personal/assistant-tasks": "workspace:*",
+    "@personal/bundle-assistant": "workspace:*",
+    "@personal/cost-metering": "workspace:*",
+    "@personal/document-reader": "workspace:*",
+    "@personal/event-bus": "workspace:*",
+    "@personal/friend-mode": "workspace:*",
+    "@personal/session-files": "workspace:*",
+    "@tanstack/react-virtual": "3.14.22",
+    "highlight.js": "11.12.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "zustand": "5.0.16"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "4.3.3",
+    "@types/react": "18.3.31",
+    "@types/react-dom": "18.3.7",
+    "@vitejs/plugin-react": "5.2.0",
+    "tailwindcss": "4.3.3",
+    "typescript": "5.9.3",
+    "vite": "7.3.7"
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "name": "xl-agent",
+  "version": "1.0.0",
+  "description": "XL-Agent (Xiaoling · 晓灵) — Security-First Personal AI Agent",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.25.0",
+  "engines": { "node": ">=24.9" },
+  "scripts": {
+    "xiaoling": "pnpm xiaoling:build && node --env-file-if-exists=.env apps/xiaoling/src/main.ts --home ./data/xiaoling --port 18792",
+    "xiaoling:build": "pnpm --filter @personal/xiaoling-web run build",
+    "friends": "node --env-file-if-exists=.env apps/friends/src/main.ts",
+    "typecheck": "tsc --noEmit && pnpm --filter @personal/xiaoling-web typecheck",
+    "test": "vitest run",
+    "eval:memory": "node evals/assistant-memory/cli.ts"
+  },
+  "devDependencies": {
+    "@personal/runtime-core": "workspace:0.1.0",
+    "@types/node": "24.19.2",
+    "typescript": "5.9.3",
+    "vitest": "3.2.7"
+  }
+}

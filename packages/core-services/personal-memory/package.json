@@ -1,0 +1,17 @@
+{
+  "name": "@personal/personal-memory",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./store": "./src/store.ts",
+    "./recall": "./src/recall.ts",
+    "./tools": "./src/tools.ts",
+    "./extractor": "./src/extractor.ts",
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "@personal/backup": "workspace:*"
+  }
+}

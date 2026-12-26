@@ -1,0 +1,4 @@
+- insert:
+    - id: assistant
+      name: '@personal/bundle-assistant'
+      config: {}

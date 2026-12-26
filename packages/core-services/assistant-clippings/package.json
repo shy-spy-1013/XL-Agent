@@ -1,0 +1,11 @@
+{
+  "name": "@personal/assistant-clippings",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./contract": "./src/contract.ts",
+    "./format": "./src/format.ts"
+  }
+}

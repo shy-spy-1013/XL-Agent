@@ -1,0 +1,14 @@
+{
+  "name": "@personal/assistant-tasks",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./contract": "./src/contract.ts",
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "@personal/session-files": "workspace:*"
+  }
+}

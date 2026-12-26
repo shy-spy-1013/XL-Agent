@@ -1,0 +1,15 @@
+{
+  "name": "@personal/web-search-provider",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./config": "./src/config.ts",
+    "./providers": "./src/providers.ts",
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "@personal/backup": "workspace:*"
+  }
+}

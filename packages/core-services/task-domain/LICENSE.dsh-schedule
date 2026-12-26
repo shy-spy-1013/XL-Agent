@@ -1,0 +1,52 @@
+MIT License
+
+Copyright (c) 2026 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+────────────────────────────────────────────────────────────────────────────
+
+本文件同时是 `packages/core-services/task-domain/src/cron.ts` 的上游许可与来源说明。
+
+来源（dsh / deepseek-harness @ 0.2.1-rc.3）：
+
+- `packages/schedule/schedule/src/domain.ts`
+  → 5 字段 Vixie cron 的字段解析、canonical 编码、`nextCronTarget`、
+  `latestCronOccurrence` / `resolveCronOccurrence`（DST gap 跳过、overlap 取较早 instant、
+  400 年搜索视界、day-of-month / day-of-week 的 AND/OR 选择）。
+- `packages/util/time/src/instant.ts`
+  → 四位数年 instant 边界（`MIN_FOUR_DIGIT_YEAR_MS` / `MAX_FOUR_DIGIT_YEAR_MS` /
+  `isFourDigitYearInstant`）、IANA 时区规范化的校验与 `Intl` canonical 化、
+  `resolveLocalInstant`（`disambiguation: 'earlier'` + 本地时间相等性判定 gap/overlap）。
+
+本地修改（相对上游的裁剪与适配，均不改变上述纯函数语义）：
+
+1. 只保留 cron 与时区原语；不引入 dsh 的 daily / weekly / every / after 规则、
+   Session 事件记录、Host 插件、投递回执、工具错误联合与 UI 读模型。
+2. 时间表示改为 **UTC epoch 毫秒**（本工程 `tasks.scheduled_at` 的口径），
+   dsh 的 canonical RFC 3339 字符串不再作为内部类型；仅 `scheduled_local` 审计字段
+   输出规则时区的本地日历文本。
+3. 错误映射到本工程领域错误：命令输入 → `DomainError('EXIT_INVALID_COMMAND')`；
+   库内规则非 canonical / 缺少字段 → `DomainIntegrityError`。
+4. 新增 `createCronRule` / `firstCronOccurrence` / `cronLocalTimeOf` 三个薄封装，
+   供 `schedule.create` / `schedule.rearm` / `schedule.scan` 共用（上游逻辑内联调用）。
+5. 新增 `resolveCronOccurrence` 的「已提交 UTC 不得重算」显式前置校验
+   （`decisionAt < committedAt` → fail loud），对应冻结契约 §4.5 的扫描口径。
+
+上游完整许可见本文件上半部分（MIT，Copyright (c) 2026 DeepSeek）。

@@ -1,0 +1,79 @@
+.xl-chat-header {
+  display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);
+  align-items:start; gap:8px; background:transparent; border:0;
+}
+.xl-chat-header > div { margin-top:13px }
+.xl-chat-header > div:last-child { justify-self:end }
+.xl-chat-header button { pointer-events:auto }
+.xl-orb-group {
+  display:flex; flex-direction:column; align-items:center; gap:4px;
+  margin-top:22px; pointer-events:none;
+}
+.xl-clay-orb {
+  width:84px; height:84px; touch-action:none; user-select:none;
+  cursor:grab; border-radius:50%; padding:0; background:transparent;
+}
+.xl-clay-orb:active { cursor:grabbing }
+.xl-clay-orb svg { width:100%; height:100%; overflow:visible; pointer-events:none }
+.xl-clay-orb svg > g[id$="-body"] { filter:drop-shadow(0 5px 8px #1510232b) }
+.dark .xl-clay-orb svg > g[id$="-body"] { filter:drop-shadow(0 6px 10px #0000005c) drop-shadow(0 0 10px #a8b9ff26) }
+.xl-status-pill {
+  background:transparent; border:none; border-radius:0; box-shadow:none; padding:2px 6px;
+  font-size:13px; line-height:18px; white-space:nowrap; cursor:pointer;
+  text-shadow:0 1px 6px var(--a-bg), 0 0 12px var(--a-bg);
+}
+.xl-clay-orb[data-state="approval"] + .xl-status-pill { color:var(--a-warn-text) }
+.xl-status-pill:hover { text-decoration:underline; text-underline-offset:3px }
+/* 消息仍滚到屏幕顶部，仅在悬浮控件附近渐隐，避免两层字叠读。 */
+.xl-chat-header + main .xl-chat-scroll {
+  scroll-padding-top:136px;
+  mask-image:linear-gradient(transparent, #0002 42px, #000 88px),
+    radial-gradient(ellipse 90px 64px at 50% 65px, transparent 45%, #000 100%);
+  mask-composite:intersect;
+}
+.xl-chat-header:has(.xl-status-pill) + main .xl-chat-scroll {
+  mask-image:linear-gradient(transparent, #0002 42px, #000 88px),
+    radial-gradient(ellipse 112px 45px at 50% 102px, #0001 53%, #000 100%);
+}
+/* 通知和断线提示仍可操作，主对话无提示时不为它们占位。 */
+/* 手机费用面板的遮罩必须盖过悬浮球和菜单，点背景时不能误开抽屉。 */
+@media (max-width: 639px) {
+  [data-testid="assistant-composer-dock"]:has([data-testid="context-meter-backdrop"]) { z-index: 35 }
+}
+.xl-budget-slot:not(:empty) ~ [data-testid="assistant-message-stream"] .xl-chat-scroll {
+  padding-top: 0;
+  scroll-padding-top: 0;
+  mask-image: none;
+}
+.xl-chat-header + main :is([data-testid="assistant-shell-error"], [data-testid="conversation-stale"], [data-testid="conversation-gap"]) { margin-top:136px }
+@media (max-width:560px) {
+  .xl-orb-group { margin-top:18px }
+  .xl-clay-orb { width:80px; height:80px }
+  .xl-status-pill { font-size:12px }
+}
+@media (max-width:350px) {
+  .xl-chat-header > div:last-child { gap:0 }
+  .xl-chat-header > div:last-child button { width:34px }
+}
+.xl-reaction {
+  position:absolute; left:-9px; bottom:-20px; border-radius:24px; font-size:18px;
+  line-height:1.1; padding:5px 8px; border:1px solid var(--a-border);
+  background:var(--a-surface); box-shadow:0 2px 6px #28170718; transform-origin:85% 10%; pointer-events:none;
+}
+.xl-wait { display:inline-flex; gap:7px; align-items:center; min-width:0; font-size:13px; line-height:22px }
+.xl-dots { display:inline-flex; gap:3px }
+.xl-dots i { width:4px; height:4px; border-radius:100%; background:currentColor; opacity:.65 }
+@media (prefers-reduced-motion:no-preference) {
+  .xl-reaction[data-live=true] { animation:xl-pop .75s both }
+  .xl-dots i { animation:xl-breathe 1.35s ease-in-out infinite }
+  .xl-dots i:nth-child(2) { animation-delay:.16s }
+  .xl-dots i:nth-child(3) { animation-delay:.32s }
+}
+@keyframes xl-pop {
+  0% { transform:scale(0) rotate(-30deg) }
+  24% { transform:scale(1.28) rotate(8deg) }
+  50% { transform:scale(.93) rotate(-2deg) }
+  76% { transform:scale(1.02) }
+  100% { transform:scale(1) }
+}
+@keyframes xl-breathe { 0%,100% { opacity:.28 } 45% { opacity:1; transform:translateY(-2px) } }

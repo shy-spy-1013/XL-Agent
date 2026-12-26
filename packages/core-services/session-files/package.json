@@ -1,0 +1,18 @@
+{
+  "name": "@personal/session-files",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./contract": "./src/contract.ts",
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-session": "0.2.1-rc.3",
+    "@deepseek-ai/dsh-tools": "0.2.1-rc.3",
+    "@personal/persistence": "workspace:*",
+    "docx": "9.16.2",
+    "exceljs": "4.4.0"
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "name": "@personal/bundle-assistant",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "dsh": "0.2.1-rc.3"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./tools": "./src/tools.ts",
+    "./reaction": "./src/reaction.ts",
+    "./prompt": "./src/prompt.ts",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "@personal/assistant-calendar": "workspace:0.1.0",
+    "@personal/assistant-skills": "workspace:0.1.0",
+    "@deepseek-ai/cordis": "4.0.5",
+    "@deepseek-ai/dsh-agent": "0.2.1-rc.3",
+    "@deepseek-ai/dsh-llm": "0.2.1-rc.3",
+    "@deepseek-ai/dsh-session": "0.2.1-rc.3",
+    "@deepseek-ai/dsh-system-prompt": "0.2.1-rc.3",
+    "@deepseek-ai/dsh-tools": "0.2.1-rc.3",
+    "@mozilla/readability": "0.6.0",
+    "@personal/assistant-browser": "workspace:*",
+    "@personal/assistant-clippings": "workspace:*",
+    "@personal/assistant-daily": "workspace:*",
+    "@personal/assistant-schedule": "workspace:*",
+    "@personal/assistant-tasks": "workspace:*",
+    "@personal/assistant-connectors": "workspace:*",
+    "@personal/document-reader": "workspace:*",
+    "@personal/event-bus": "workspace:*",
+    "@personal/guardrails": "workspace:*",
+    "@personal/persistence": "workspace:*",
+    "@personal/personal-memory": "workspace:*",
+    "@personal/session-files": "workspace:*",
+    "@personal/web-search-provider": "workspace:*",
+    "linkedom": "0.18.12",
+    "@personal/assistant-watches": "workspace:*"
+  }
+}

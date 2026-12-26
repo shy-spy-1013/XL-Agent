@@ -1,0 +1,13 @@
+{
+  "name": "@personal/assistant-daily",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "exceljs": "4.4.0"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./contract": "./src/contract.ts"
+  }
+}

@@ -1,0 +1,289 @@
+#xl-lab{--paper:light-dark(#f5f7f7,#13191f);--surface:light-dark(#fff,#1d252c);--fg:light-dark(#192a32,#eef6fa);--mute:light-dark(#64747f,#abbac4);--line:light-dark(#e2e8e9,#35424b);--teal:light-dark(#08796f,#64daca);--tm:light-dark(#24a498,#4dc9bb);--tk:light-dark(#8175d5,#af9efa);--ok:light-dark(#08765d,#57c9a5);--wait:light-dark(#996011,#f9c573);--warn:light-dark(#e5ac52,#e8b05c);--fail:light-dark(#bd4445,#ff9086);--soft:color-mix(in srgb,var(--teal) 8%,var(--surface));--r:15px;--pad:13px;color:var(--fg);font:14px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;font-variant-numeric:tabular-nums;background:var(--paper);container:lab / inline-size;min-width:0;isolation:isolate}
+#xl-lab *{box-sizing:border-box}
+#xl-lab :is(h1,h2,h3,p,dl,dt,dd){margin:0;color:inherit;line-height:1.45}
+#xl-lab h1{font-size:23px;letter-spacing:-.4px;font-weight:650}
+#xl-lab h2{font-size:17px;font-weight:620}
+#xl-lab h3{font-size:14px;font-weight:600}
+#xl-lab :is(button,input,select,textarea){font:inherit;letter-spacing:normal;color:inherit;background:transparent;min-width:0;border:0;padding:0;margin:0;box-shadow:none}
+#xl-lab :is(select,button,summary){cursor:pointer}
+#xl-lab :is(button,select,summary,input,textarea):focus-visible{outline:2px solid var(--tm);outline-offset:2px}
+#xl-lab .shell{max-width:1290px;margin:auto;padding:0 clamp(12px,2.6cqw,36px)}
+#xl-lab .top{background:var(--surface);border-bottom:1px solid var(--line)}
+#xl-lab .flex,#xl-lab .spread,#xl-lab .brand,#xl-lab .nav,#xl-lab .tabs{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#xl-lab .spread{justify-content:space-between}
+#xl-lab .brand{font-size:16px;font-weight:650;letter-spacing:.3px}
+#xl-lab .logo{background:#0b756e;border-radius:10px;width:32px;height:32px;display:flex;align-items:center;justify-content:center;gap:3px;transform:rotate(-4deg)}
+#xl-lab .logo i{background:#eafff7;border-radius:5px;transform:skew(-13deg);width:4px;height:11px}
+#xl-lab .logo i:nth-child(2){height:20px}
+#xl-lab .logo i:nth-child(3){background:#b3eea0;height:15px}
+#xl-lab .nav{gap:26px}
+#xl-lab .nav button{height:62px;position:relative;font-weight:520;color:var(--mute);border-radius:0}
+#xl-lab .nav button[aria-current=true],#xl-lab button:hover{color:var(--teal)}
+#xl-lab .nav button[aria-current=true]:after{content:"";position:absolute;inset:auto 0 -1px;height:3px;background:var(--teal);border-radius:3px}
+#xl-lab .muted,#xl-lab small{color:var(--mute);font-size:12px}
+#xl-lab .pill,#xl-lab .tag{padding:3px 8px;border-radius:6px;font-size:12px;font-weight:520;white-space:nowrap;display:inline-flex;align-items:center;gap:5px}
+#xl-lab .pill{color:var(--teal);background:var(--soft)}
+#xl-lab .tag{color:var(--sc);background:color-mix(in srgb,var(--sc) 9%,var(--surface))}
+#xl-lab .ok{--sc:var(--ok)}#xl-lab .wait{--sc:var(--wait)}#xl-lab .fail,#xl-lab .err{--sc:var(--fail)}#xl-lab .err{--sc:var(--mute)}#xl-lab .legend .wait .dot{background:var(--warn)}
+#xl-lab .dot{width:7px;height:7px;background:var(--sc,var(--tm));border-radius:50%;display:inline-block;flex-shrink:0}
+#xl-lab .body{padding-top:22px;padding-bottom:22px;display:grid;grid-template-columns:100%;gap:16px}
+#xl-lab .sub{margin-top:4px;color:var(--mute);font-size:13px}
+#xl-lab .box{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);min-width:0}
+#xl-lab .pad{padding:18px 20px}
+#xl-lab .button,#xl-lab select,#xl-lab textarea,#xl-lab input{background:var(--surface);border:1px solid var(--line);border-radius:9px;padding:7px 11px;font-size:13px;max-width:100%}
+#xl-lab select{padding-right:8px;min-height:35px;text-overflow:ellipsis}
+#xl-lab .button:hover,#xl-lab select:hover{border-color:var(--tm)}
+#xl-lab .accent,#xl-lab .accent:hover{background:var(--teal);color:var(--surface);border-color:var(--teal)}
+#xl-lab .tabs{background:var(--paper);padding:4px;border-radius:10px;gap:2px}
+#xl-lab .tabs button{font-size:13px;border-radius:7px;padding:5px 11px;color:var(--mute);white-space:nowrap}
+#xl-lab .tabs button.on{background:var(--surface);color:var(--teal);font-weight:600;box-shadow:0 1px 4px #06141915}
+#xl-lab .tiles{display:grid;grid-template-columns:1.06fr 1fr 1fr;gap:14px}
+#xl-lab .tile{padding:17px 18px 14px;display:flex;flex-direction:column;justify-content:space-between;gap:9px}
+#xl-lab .metric{font-size:28px;font-weight:620;letter-spacing:-.7px;line-height:1.15}
+#xl-lab .metric small{font-size:13px;font-weight:450;letter-spacing:0}
+#xl-lab .ring{display:grid;place-items:center;border-radius:50%;width:88px;aspect-ratio:1;flex-shrink:0}
+#xl-lab .ring>div{display:grid;align-content:center;text-align:center;background:var(--surface);border-radius:50%;width:71px;height:71px;line-height:1.1;font-size:22px;font-weight:600}
+#xl-lab .ring small{font-size:11px;font-weight:450;margin-top:3px}
+#xl-lab .legend{flex:1;display:grid;gap:5px}
+#xl-lab .legend button{font-size:13px;padding:1px 4px}
+#xl-lab .sticks{display:flex;align-items:end;height:54px;gap:2px}
+#xl-lab .sticks button{height:100%;flex:1;display:flex;align-items:end;position:relative}
+#xl-lab .sticks i{display:block;width:100%;height:var(--v);border-radius:3px 3px 1px 1px;background:var(--c);opacity:.65}
+#xl-lab .sticks .max i,#xl-lab .sticks button:hover i,#xl-lab .sticks button:focus-visible i{opacity:1}
+#xl-lab .peak{font-size:12px;text-align:right;color:var(--mute)}
+#xl-lab .groupList{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+#xl-lab .groupList button{border:1px solid var(--line);border-radius:10px;padding:10px 12px;text-align:left;font-size:13px}
+#xl-lab .groupList button.active{border-color:var(--teal);background:var(--soft)}
+#xl-lab .ribbon{display:flex;gap:3px;margin-top:8px}
+#xl-lab .ribbon>i{flex:1;height:7px;border-radius:2px;background:var(--sc)}
+#xl-lab i.wait{--sc:var(--warn)}
+#xl-lab .head{display:grid;gap:14px;padding:17px 19px 15px}
+#xl-lab .ln{border-top:1px solid var(--line)}
+#xl-lab .row{width:100%;display:grid;align-items:center;text-align:left;gap:15px;grid-template-columns:minmax(180px,1.8fr) .65fr 1fr 1.08fr 50px 12px;padding:var(--pad) 20px;border-top:1px solid var(--line);font-size:13px;line-height:1.45}
+#xl-lab .colhead{background:color-mix(in srgb,var(--paper) 70%,var(--surface));font-size:12px;color:var(--mute);padding-block:10px}
+#xl-lab button.row:hover,#xl-lab .tableRow:hover{background:var(--soft)}
+#xl-lab .question{display:flex;gap:10px;align-items:baseline;min-width:0}
+#xl-lab .qid{font-size:12px;color:var(--teal);font-weight:620;min-width:30px}
+#xl-lab .rail{height:7px;display:flex;overflow:hidden;width:100%;border-radius:4px;background:var(--paper)}
+#xl-lab .rail i{height:100%;border-radius:3px}
+#xl-lab .measure{display:flex;align-items:center;gap:9px;min-width:0}
+#xl-lab .measure b{min-width:46px;text-align:right;font-size:12px;font-weight:500;white-space:nowrap}
+#xl-lab .pages{padding:12px 20px}
+#xl-lab .pages button{font-size:13px;border-radius:7px;min-width:29px;padding:4px 6px}
+#xl-lab .pages button.on{color:var(--teal);background:var(--soft);font-weight:600}
+#xl-lab .quiet{color:var(--teal);font-size:13px;font-weight:530}
+#xl-lab .twins{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px}
+#xl-lab .chapter{display:grid;gap:12px;align-content:start;min-width:0;overflow-wrap:anywhere}
+#xl-lab .item{padding:12px 0;border-top:1px solid var(--line);white-space:pre-wrap;font-size:13px;overflow-wrap:anywhere}
+#xl-lab .item:first-child{border:0}
+#xl-lab .item:last-child{padding-bottom:0}
+#xl-lab .item p{margin-top:5px}
+#xl-lab .marked{background:var(--soft);border-radius:10px;padding:12px 14px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+#xl-lab .fault{background:color-mix(in srgb,var(--fail) 7%,var(--surface))}
+#xl-lab .cell{padding:10px 12px;text-align:center;min-width:0;overflow-wrap:anywhere}
+#xl-lab .cells{display:grid;align-items:center;gap:6px;grid-template-columns:minmax(160px,1.7fr) repeat(var(--n),minmax(68px,1fr));padding:3px 12px;border-top:1px solid var(--line);font-size:13px}
+#xl-lab .cells .first{text-align:left;display:flex;gap:5px;align-items:baseline}
+#xl-lab .heat{border-radius:7px;background:color-mix(in srgb,var(--c) var(--pct),var(--surface));font-weight:550;white-space:nowrap}
+#xl-lab .heat:hover{box-shadow:inset 0 0 0 1px var(--teal)}
+#xl-lab .sep{color:var(--line)}
+#xl-lab .scroll{max-width:100%;overflow:auto}
+#xl-lab .notes{width:100%;resize:vertical}
+#xl-lab .empty{padding:36px;text-align:center;color:var(--mute)}
+#xl-lab .mono{overflow-wrap:anywhere;white-space:pre-wrap}
+#xl-lab .wideOnly{display:inline}
+#xl-lab .narrow{display:none}
+#xl-lab .subtle{color:var(--mute);font-size:13px}
+#xl-lab .multi{display:grid;grid-template-columns:repeat(var(--n),minmax(0,1fr));gap:8px}
+#xl-lab .choice{border:1px solid var(--line);padding:10px 9px;border-radius:11px;display:grid;gap:5px;justify-items:start;align-content:start;text-align:left;font-size:13px}
+#xl-lab .choice.selected{border-color:var(--tm);background:var(--soft);color:var(--teal)}
+#xl-lab .split{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+#xl-lab .vlist{display:grid;gap:9px}
+#xl-lab .compareStats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+@container lab (max-width:850px){
+#xl-lab .metric{font-size:23px}
+#xl-lab .wideOnly{display:none}
+#xl-lab .tiles{gap:8px;grid-template-columns:1.12fr 1fr 1fr}
+#xl-lab .tile{padding:13px 12px}
+#xl-lab .groupList{gap:7px}
+#xl-lab .groupList button{padding:9px;font-size:12px}
+#xl-lab .ring{width:70px}
+#xl-lab .ring>div{width:55px;height:55px;font-size:18px}
+#xl-lab .row{grid-template-columns:minmax(170px,1.65fr) 78px 1fr 1fr 12px;gap:11px;padding-inline:15px}
+#xl-lab .row .price{display:none}
+#xl-lab .measure{gap:3px}
+#xl-lab .multi{grid-template-columns:repeat(3,1fr)}
+#xl-lab .cells{min-width:calc(172px + var(--n) * 85px)}
+}
+@container lab (max-width:680px){
+#xl-lab .nav{order:3;width:100%;justify-content:space-between;gap:10px}
+#xl-lab .nav button{height:42px;flex:1;font-size:13px}
+#xl-lab .top .shell{padding-top:12px;gap:1px}
+#xl-lab h1{font-size:19px}
+#xl-lab .tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
+#xl-lab .tiles>:first-child{grid-column:1/-1}
+#xl-lab .tiles>:first-child>.flex{justify-content:space-around;gap:18px}
+#xl-lab .legend{grid-template-columns:repeat(2,1fr)}
+#xl-lab .groupList{grid-template-columns:1fr 1fr}
+#xl-lab .row{grid-template-columns:1fr 1fr;gap:7px 18px}
+#xl-lab .row .question{grid-column:1/-1}
+#xl-lab .row .arr,#xl-lab .colhead{display:none}
+#xl-lab .row .price{display:block;text-align:right;grid-area:2/2}
+#xl-lab .narrow{display:inline;white-space:nowrap;font-size:11px;color:var(--mute)}
+#xl-lab .pad,#xl-lab .head,#xl-lab .pages{padding:14px}
+#xl-lab .body{padding-block:14px;gap:12px}
+#xl-lab .twins,#xl-lab .compareStats{grid-template-columns:100%}
+#xl-lab .sticks{gap:1px;height:42px}
+#xl-lab .tile .peak{width:100%;text-align:left}
+#xl-lab .tabs button{font-size:12px;padding:6px 8px}
+#xl-lab .split{grid-template-columns:100%}
+#xl-lab .multi{grid-template-columns:repeat(2,1fr)}
+#xl-lab .metric{font-size:21px}
+#xl-lab .tile .spread{gap:4px}
+#xl-lab .legend button{gap:2px;font-size:12px}
+#xl-lab .flex{gap:7px}
+}
+
+body{margin:0;background:light-dark(#f5f7f7,#13191f)}
+#xl-lab .negative,#xl-lab .negative:hover{background:var(--fail);color:var(--surface);border-color:var(--fail)}
+#xl-lab .review{border-block:1px solid var(--line);padding-block:14px}
+#xl-lab .row{grid-template-columns:minmax(170px,1.85fr) minmax(100px,.8fr) 1fr 1.05fr 68px 12px}
+#xl-lab .row .question,#xl-lab .cell,#xl-lab .sub{overflow-wrap:anywhere}
+#xl-lab .row .price{font-size:12px}
+#xl-lab .cells{min-width:calc(200px + var(--n) * 110px)}
+#xl-lab .stick,.choice:disabled{cursor:default}
+#xl-lab .measure b{min-width:54px}
+#xl-lab .marked{overflow-wrap:anywhere}
+#xl-lab .groupList{grid-template-columns:repeat(auto-fit,minmax(min(155px,100%),1fr))}
+#xl-lab .review .button{min-height:35px}
+#xl-lab .review .negative{font-weight:600}
+#xl-lab .ring{max-width:88px}
+#xl-lab input[hidden]{display:none}
+@container lab (max-width:850px){
+ #xl-lab .row{grid-template-columns:minmax(160px,1.65fr) 100px 1fr 1fr 12px}
+}
+@container lab (max-width:680px){
+ #xl-lab .row{grid-template-columns:1fr 1fr}
+ #xl-lab .groupList{grid-template-columns:1fr 1fr}
+ #xl-lab .measure b{min-width:42px}
+}
+
+#xl-lab .mini-result .ribbon{gap:2px}
+#xl-lab .mini-result .ribbon i{height:5px}
+#xl-lab .mini-result i.err,#xl-lab .ribbon i.err{background:var(--mute)}
+#xl-lab .statusLabel{white-space:nowrap}
+
+#xl-lab .choice.baseline{background:var(--paper);color:var(--mute);border-style:dashed}
+#xl-lab .choice:disabled{cursor:default;opacity:1}
+#xl-lab .choice:not(:disabled):hover{border-color:var(--tm)}
+
+#xl-lab .nav[hidden]{display:none}
+#xl-lab .item.spread{white-space:normal}
+@container lab (max-width:580px){
+ #xl-lab .top .brand{font-size:14px;gap:6px}
+ #xl-lab .top .flex{gap:7px}
+ #xl-lab .top .flex .pill{display:none}
+}
+#xl-lab .batch-bar{padding:13px 18px}
+#xl-lab .batch-bar label,#xl-lab .question-bar label{display:flex;align-items:center;gap:12px;min-width:0;font-weight:560}
+#xl-lab .batch-bar select{font-weight:450}
+#xl-lab .history{margin-top:9px}
+#xl-lab .history[open] .multi{margin-top:10px}
+#xl-lab .desk{min-width:0;display:grid;grid-template-columns:100%;gap:14px}
+#xl-lab .review-controls{position:sticky;top:0;z-index:3;align-self:start;display:grid;gap:12px;padding:15px 18px;background:var(--surface);box-shadow:0 4px 12px #14241b06}
+#xl-lab .question-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:12px;border-bottom:1px solid var(--line)}
+#xl-lab .question-bar label{flex:1;white-space:nowrap}
+#xl-lab .question-bar select{flex:1;width:0;font-weight:560;font-size:15px;padding:9px 11px}
+#xl-lab .stepper,#xl-lab .decision-line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#xl-lab .stepper{flex-wrap:nowrap}
+#xl-lab .stepper .muted{min-width:52px;text-align:center}
+#xl-lab .stepper button:disabled{opacity:.4;cursor:default}
+#xl-lab .decision-grid{display:grid;gap:12px}
+#xl-lab .paired .decision-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+#xl-lab .paired .decision-line:last-child{border-left:1px solid var(--line);padding-left:16px}
+#xl-lab .decision-line strong{font-size:13px;color:var(--teal)}
+#xl-lab .decision-line button{min-height:36px}
+#xl-lab .evidence-tabs .tabs{width:max-content;max-width:100%;background:transparent;gap:18px;padding:0}
+#xl-lab .evidence-tabs .tabs button{padding:7px 4px;border-radius:0;box-shadow:none;font-size:14px;border-bottom:2px solid transparent}
+#xl-lab .evidence-tabs .tabs .on{border-color:var(--teal)}
+#xl-lab .mini-result .ribbon{margin:0 0 6px}
+#xl-lab .answer-pane .usage{border-top:1px solid var(--line);padding-top:12px}
+#xl-lab .usage .split{margin-block:10px}
+#xl-lab .answer-pane .evidence{border-top:1px solid var(--line);padding-top:12px}
+#xl-lab .evidence>.item:first-child{padding-top:0}
+#xl-lab .evidence h3:not(:first-child){margin-top:14px}
+#xl-lab .memo textarea{max-height:120px}
+@container lab (max-width:900px){
+ #xl-lab .paired .decision-grid{grid-template-columns:100%;gap:5px}
+ #xl-lab .paired .decision-line:last-child{border:0;padding:0}
+}
+@container lab (max-width:680px){
+ #xl-lab .batch-bar,#xl-lab .review-controls{padding:11px 12px}
+ #xl-lab .batch-bar label{font-size:13px;gap:6px}
+ #xl-lab .batch-bar select{font-size:12px}
+ #xl-lab .question-bar{display:grid;grid-template-columns:100%;gap:7px;padding-bottom:9px}
+ #xl-lab .stepper{justify-content:space-between}
+ #xl-lab .question-bar label{gap:7px;font-size:13px}
+ #xl-lab .question-bar select{font-size:13px;min-height:40px}
+ #xl-lab .review-controls{gap:7px}
+ #xl-lab .decision-line{gap:6px}
+ #xl-lab .decision-line .button,#xl-lab .stepper button{padding:7px 9px;font-size:12px;min-height:38px}
+ #xl-lab .decision-line .quiet{font-size:12px}
+ #xl-lab .decision-line strong{font-size:12px}
+ #xl-lab .evidence-tabs .tabs{width:100%;justify-content:space-around;gap:5px}
+ #xl-lab .evidence-tabs .tabs button{font-size:13px}
+ #xl-lab .review-controls:has(textarea){position:static}
+}
+@media(max-height:560px){#xl-lab .review-controls{position:static}}
+
+#xl-lab .paired .pane-heading{display:grid;gap:6px}
+#xl-lab .full-title{display:none}
+@container lab (max-width:680px){
+ #xl-lab .full-title{display:block}
+ #xl-lab .batch-bar .spread>small{display:none}
+ #xl-lab .decision-line .quiet{min-height:38px}
+ #xl-lab .decision-line{gap:8px}
+}
+@container lab (max-width:355px){
+ #xl-lab .decision-line .button{padding-inline:5px}
+ #xl-lab .decision-line{gap:4px}
+}
+#xl-lab .failure-filter{white-space:nowrap;min-height:38px}
+#xl-lab .failure-filter[aria-pressed=true]{color:var(--fail);border-color:var(--fail);background:color-mix(in srgb,var(--fail) 7%,var(--surface));font-weight:600}
+#xl-lab .failure-filter:disabled{cursor:default;color:var(--mute)}
+@container lab (max-width:760px){
+ #xl-lab .question-bar{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}
+ #xl-lab .question-bar label{grid-column:1/-1}
+ #xl-lab .question-bar .failure-filter{justify-self:start;font-size:12px;padding:6px 8px}
+ #xl-lab .question-bar .stepper{gap:5px}
+ #xl-lab .stepper .muted{min-width:36px;text-align:center}
+}
+@container lab (max-width:365px){
+ #xl-lab .question-bar .stepper button{padding-inline:4px}
+ #xl-lab .question-bar .failure-filter{padding-inline:4px}
+ #xl-lab .question-bar .stepper{gap:2px}
+}
+#xl-lab input[type=checkbox]{width:15px;height:15px;padding:0;margin:0;border:0;border-radius:4px;accent-color:var(--teal);flex-shrink:0;cursor:pointer}
+#xl-lab .button:disabled{opacity:.45;cursor:default}
+#xl-lab .button:disabled:hover{border-color:var(--line)}
+#xl-lab .review-bar{display:grid;gap:12px}
+#xl-lab .export-panel{border-top:1px solid var(--line);padding-top:12px;display:grid;gap:9px}
+#xl-lab .export-head{gap:8px}
+#xl-lab .export-quick{gap:12px}
+#xl-lab .export-chips{display:flex;flex-wrap:wrap;gap:8px;max-height:152px;overflow:auto;padding-block:2px}
+#xl-lab .batch-chip{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid var(--line);border-radius:10px;background:var(--paper);font-size:12px;cursor:pointer;max-width:100%}
+#xl-lab .batch-chip:hover{border-color:var(--tm)}
+#xl-lab .batch-chip.selected{border-color:var(--tm);background:var(--soft)}
+#xl-lab .batch-chip.is-hidden{border-style:dashed;opacity:.82}
+#xl-lab .batch-chip strong{font-size:12px;color:var(--fg)}
+#xl-lab .chip-count{color:var(--mute)}
+#xl-lab .chip-count.has-rev{color:var(--teal);font-weight:600}
+#xl-lab .chip-tag{padding:1px 6px;border-radius:5px;font-size:11px;color:var(--teal);background:color-mix(in srgb,var(--teal) 12%,var(--surface))}
+#xl-lab .chip-tag.muted-tag{color:var(--mute);background:color-mix(in srgb,var(--mute) 12%,var(--surface))}
+#xl-lab .notice-line{font-size:12px;color:var(--teal);min-height:0}
+#xl-lab .notice-line:empty{display:none}
+@container lab (max-width:680px){
+ #xl-lab .review-bar{gap:10px}
+ #xl-lab .export-quick{gap:8px}
+ #xl-lab .batch-chip{padding:6px 8px;gap:5px}
+}
+#xl-lab .cell.missing{color:var(--mute);opacity:.65;cursor:default}

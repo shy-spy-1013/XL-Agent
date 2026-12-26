@@ -1,0 +1,544 @@
+@import "tailwindcss";
+
+/*
+ * 2026-11-09 · 主流浅色对话壳（第三阶段「对话壳主格局改造」）
+ *
+ * 结构：
+ * 1) 主题变量：字体、字号、圆角、阴影；颜色恢复 Tailwind 默认浅色调（不再把 slate/sky
+ *    映射成深色阶），历史组件里带 `dark:` 的深色变体在根节点无 `.dark` 时自然不生效；
+ * 2) 全局底座：白底、近黑正文、浅色滚动条 / 选区 / 原生控件；
+ * 3) 少量工具类：小字整体 +1px（沿用上一轮的字号纪律）、区块标题与等宽证据行。
+ *
+ * 颜色纪律：主区白底、左栏 #f6f6f7、边框 zinc-200/300、正文 zinc-900、次要 zinc-500；
+ * 主按钮近黑 #111113、用户气泡 #f3f3f4；语义色只用于成功 emerald / 失败 rose / 警告 amber。
+ */
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  /* 字体：系统栈，等宽用于路径 / 命令 / token / 代码。零外部资源。 */
+  --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* 字号：正文 14–15px；小字整体 +1px（历史组件用 text-[10px]/text-[11px]，在 utilities 覆盖）。 */
+  --text-xs: 0.8125rem; /* 13px：区块标题 / 标签 */
+  --text-xs--line-height: 1.6;
+  --text-sm: 0.9375rem; /* 15px：正文 */
+  --text-sm--line-height: 1.6;
+
+  /* 圆角：卡片 10px，浮层 14px。 */
+  --radius-xl: 0.625rem;
+  --radius-2xl: 0.875rem;
+
+  /* 阴影：浅色下的轻量悬浮感，不制造深色厚重卡片。 */
+  --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.06);
+  --shadow-md: 0 8px 24px -12px rgb(0 0 0 / 0.16);
+  --shadow-lg: 0 16px 40px -16px rgb(0 0 0 / 0.2);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  html {
+    color-scheme: light;
+    background-color: #ffffff;
+    --cost-s1: #257de0;
+    --cost-s2: #f47230;
+    --cost-s3: #00b894;
+    --cost-s4: #f2a600;
+    --cost-s5: #ee7fac;
+    --cost-s6: #008a17;
+    --cost-ring-ok: #1C1917;
+    --cost-ring-mid: #B47D18;
+    --cost-ring-hi: #C2410C;
+    --cost-track: rgba(28, 25, 23, 0.09);
+    --cost-ok-text: #166534;
+    --cost-pop-shadow: 0 12px 40px rgba(28, 25, 23, 0.12), 0 2px 6px rgba(28, 25, 23, 0.06);
+  }
+
+  body {
+    margin: 0;
+    overflow: hidden;
+    background-color: #ffffff;
+    color: #18181b;
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* 原生控件浅色兜底：即使个别 <select>/<input> 还没换统一样式组件，也不出现深色块。 */
+  select,
+  option,
+  input[type="date"],
+  input[type="file"] {
+    color-scheme: light;
+  }
+
+  select option {
+    background-color: #ffffff;
+    color: #18181b;
+  }
+
+  ::selection {
+    background-color: rgb(17 17 19 / 0.16);
+    color: #18181b;
+  }
+
+  /* 键盘焦点必须可见（V8）：全站统一近黑 ring。 */
+  :focus-visible {
+    outline: 2px solid rgb(17 17 19 / 0.55);
+    outline-offset: 2px;
+  }
+
+  /* 主流浅色窄滚动条：浅轨道 + 灰色滑块，悬停略深。 */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #c4c4c8 #f4f4f5;
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: #f4f4f5;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    border: 2px solid #f4f4f5;
+    border-radius: 8px;
+    background: #c4c4c8;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: #a1a1aa;
+  }
+}
+
+@layer utilities {
+  /* 小字整体 +1px（不改变任何布局类，只抬字号）。 */
+  .text-\[9px\] {
+    font-size: 10px;
+  }
+
+  .text-\[10px\] {
+    font-size: 11px;
+  }
+
+  .text-\[11px\] {
+    font-size: 12px;
+  }
+
+  .text-\[12px\] {
+    font-size: 13px;
+  }
+
+  .text-\[13px\] {
+    font-size: 14px;
+  }
+
+  /* 统一的「区块标题」：13px、字距略开、中性灰。 */
+  .oc-section-label {
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    color: #71717a;
+  }
+
+  /* 统一的等宽证据行（命令 / 路径 / token / ID）。 */
+  .oc-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* 流式光标的呼吸，纯 CSS，不占 JS 帧预算。 */
+@keyframes wp4-caret {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.15;
+  }
+}
+
+.wp4-caret {
+  animation: wp4-caret 1s steps(1, end) infinite;
+}
+
+/*
+ * 2026-11-08 · 输入区「插话」气泡：
+ * - 未送达时轻微漂浮（提示它还在等安全点，不是已经进入上下文）；
+ * - 送达瞬间向上滑出（消除生硬消失），并短暂保留「已插入对话」确认。
+ */
+@keyframes wp-inbox-bubble-float {
+  0%,
+  100% {
+    box-shadow: 0 8px 24px -14px rgb(17 17 19 / 0.22);
+  }
+  50% {
+    box-shadow: 0 12px 30px -12px rgb(17 17 19 / 0.32);
+  }
+}
+
+.wp-inbox-bubble {
+  animation: wp-inbox-bubble-float 2.4s ease-in-out infinite;
+}
+
+@keyframes wp-inbox-fall {
+  0% {
+    transform: translateY(6px);
+    opacity: 0.85;
+  }
+  35% {
+    transform: translateY(-18px);
+    opacity: 1;
+  }
+  70% {
+    transform: translateY(-6px);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translateY(-2px);
+    opacity: 0.78;
+  }
+}
+
+.wp-inbox-falling {
+  animation: wp-inbox-fall 520ms cubic-bezier(0.22, 0.8, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wp4-caret {
+    animation: none;
+  }
+
+  .wp-inbox-bubble,
+  .wp-inbox-falling {
+    animation: none;
+  }
+}
+
+[data-assistant-theme="light"] {
+  --a-bg: #FAF9F5;
+  --a-drawer: #F3F1EA;
+  --a-surface: #FFFFFF;
+  --a-surface-2: #F4F2EC;
+  --a-user-bubble: #ECE9E0;
+  --a-border: rgba(28, 25, 23, 0.085);
+  --a-border-strong: rgba(28, 25, 23, 0.16);
+  --a-text: #1C1917;
+  --a-text-2: #57534E;
+  --a-text-3: #6B665E;
+  --a-primary: #1C1917;
+  --a-primary-fg: #FAF9F5;
+  --a-hover: rgba(28, 25, 23, 0.055);
+  --a-active: rgba(28, 25, 23, 0.09);
+  --a-shadow-capsule: 0 6px 26px rgba(28, 25, 23, 0.06), 0 1px 3px rgba(28, 25, 23, 0.04);
+  --a-shadow-card: 0 2px 10px rgba(28, 25, 23, 0.035);
+  --xl-mark-bg-1: #2C2723;
+  --xl-mark-bg-2: #1C1917;
+  --xl-mark-fg: #FAF9F5;
+  --xl-mark-muted: rgba(250, 249, 245, 0.42);
+  --xl-mark-amber-1: #FBBF24;
+  --xl-mark-amber-2: #EA8A1A;
+  --xl-modal-backdrop: rgba(28, 25, 23, 0.34);
+  --xl-modal-shadow: 0 28px 64px -20px rgba(28, 25, 23, 0.28), 0 4px 16px -4px rgba(28, 25, 23, 0.10);
+  --a-fade-bottom: linear-gradient(to top, #FAF9F5 74%, rgba(250, 249, 245, 0));
+  --a-warn-bg: #FBF5E6;
+  --a-warn-border: rgba(180, 125, 24, 0.25);
+  --a-warn-text: #7A5210;
+  --a-ok-bg: #ECFDF5;
+  --a-ok-border: rgba(21, 128, 61, 0.28);
+  --a-ok-text: #166534;
+  --a-err-bg: #FEF2F2;
+  --a-err-border: rgba(194, 65, 12, 0.28);
+  --a-err-text: #9A3412;
+  --a-ok: #15803D;
+  --a-err: #C2410C;
+  --cost-s1: #257de0;
+  --cost-s2: #f47230;
+  --cost-s3: #00b894;
+  --cost-s4: #f2a600;
+  --cost-s5: #ee7fac;
+  --cost-s6: #008a17;
+  --cost-ring-ok: #1C1917;
+  --cost-ring-mid: #B47D18;
+  --cost-ring-hi: #C2410C;
+  --cost-track: rgba(28, 25, 23, 0.09);
+  --cost-ok-text: #166534;
+  --cost-pop-shadow: 0 12px 40px rgba(28, 25, 23, 0.12), 0 2px 6px rgba(28, 25, 23, 0.06);
+  color-scheme: light;
+}
+
+[data-assistant-theme="dark"] {
+  --a-bg: #111112;
+  --a-drawer: #171719;
+  --a-surface: #1B1B1E;
+  --a-surface-2: #222226;
+  --a-user-bubble: #26262B;
+  --a-border: rgba(255, 255, 255, 0.095);
+  --a-border-strong: rgba(255, 255, 255, 0.2);
+  --a-text: #EEEDE9;
+  --a-text-2: #B5B4AD;
+  --a-text-3: #96958E;
+  --a-primary: #F2F1EC;
+  --a-primary-fg: #121213;
+  --a-hover: rgba(255, 255, 255, 0.065);
+  --a-active: rgba(255, 255, 255, 0.12);
+  --a-shadow-capsule: 0 10px 34px rgba(0, 0, 0, 0.45), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --a-shadow-card: 0 4px 16px rgba(0, 0, 0, 0.26);
+  --xl-mark-bg-1: #F3F1EA;
+  --xl-mark-bg-2: #E6E2D7;
+  --xl-mark-fg: #181715;
+  --xl-mark-muted: rgba(24, 23, 21, 0.38);
+  --xl-mark-amber-1: #F59E0B;
+  --xl-mark-amber-2: #D97706;
+  --xl-modal-backdrop: rgba(0, 0, 0, 0.58);
+  --xl-modal-shadow: 0 32px 72px -18px rgba(0, 0, 0, 0.72), 0 6px 20px -4px rgba(0, 0, 0, 0.45);
+  --a-fade-bottom: linear-gradient(to top, #111112 74%, rgba(17, 17, 18, 0));
+  --a-warn-bg: rgba(217, 155, 45, 0.12);
+  --a-warn-border: rgba(217, 155, 45, 0.28);
+  --a-warn-text: #E9BE72;
+  --a-ok-bg: rgba(74, 222, 128, 0.12);
+  --a-ok-border: rgba(74, 222, 128, 0.3);
+  --a-ok-text: #86EFAC;
+  --a-err-bg: rgba(251, 146, 60, 0.12);
+  --a-err-border: rgba(251, 146, 60, 0.32);
+  --a-err-text: #FDBA74;
+  --a-ok: #4ADE80;
+  --a-err: #FB923C;
+  --cost-s1: #338ced;
+  --cost-s2: #e76624;
+  --cost-s3: #00a888;
+  --cost-s4: #d28e05;
+  --cost-s5: #e24d8b;
+  --cost-s6: #0aac23;
+  --cost-ring-ok: #EEEDE9;
+  --cost-ring-mid: #E0A63A;
+  --cost-ring-hi: #F07850;
+  --cost-track: rgba(255, 255, 255, 0.12);
+  --cost-ok-text: #7FD39A;
+  --cost-pop-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+  color-scheme: dark;
+}
+
+[data-assistant-theme="dark"] select,
+[data-assistant-theme="dark"] option,
+[data-assistant-theme="dark"] input[type="time"],
+[data-assistant-theme="dark"] input[type="date"],
+[data-assistant-theme="dark"] input[type="file"] {
+  color-scheme: dark;
+}
+
+[data-assistant-theme="dark"] select option {
+  background-color: #1B1B1E;
+  color: #EEEDE9;
+}
+
+[data-assistant-theme] :focus-visible {
+  outline: 2px solid var(--a-border-strong);
+  outline-offset: 2px;
+}
+
+[data-assistant-theme] .a-capsule textarea:focus-visible {
+  outline: none;
+}
+
+[data-assistant-theme="dark"] * {
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+
+[data-assistant-theme="light"] * {
+  scrollbar-color: rgba(28, 25, 23, 0.22) transparent;
+}
+
+.a-bg { background-color: var(--a-bg); }
+.a-drawer { background-color: var(--a-drawer); }
+.a-surface { background-color: var(--a-surface); }
+.a-surface-2 { background-color: var(--a-surface-2); }
+.a-user-bubble { background-color: var(--a-user-bubble); }
+.a-assistant-bubble {
+  background-color: var(--a-surface);
+  border: 1px solid var(--a-border);
+  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.035);
+}
+[data-assistant-theme="dark"] .a-assistant-bubble {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
+}
+.a-border { border-color: var(--a-border); }
+.a-border-strong { border-color: var(--a-border-strong); }
+.a-text { color: var(--a-text); }
+.a-text-2 { color: var(--a-text-2); }
+.a-text-3 { color: var(--a-text-3); }
+.a-primary { background-color: var(--a-primary); color: var(--a-primary-fg); }
+.a-hover:hover { background-color: var(--a-hover); }
+/* 原话与回复共用定位样式。轮廓不占行高，虚拟列表无需重新测量。 */
+[data-assistant-theme] .a-locate:not([data-role="user"]):not(:has(> div > .a-assistant-bubble)),
+[data-assistant-theme] .a-locate > .a-user-bubble,
+[data-assistant-theme] .a-locate > div > .a-assistant-bubble {
+  outline: 2px solid transparent;
+  outline-offset: 4px;
+  transition: outline-color 420ms ease-out, box-shadow 420ms ease-out;
+}
+[data-assistant-theme] .a-locate[data-message-row] {
+  outline-offset: -2px;
+}
+[data-assistant-theme] .a-locate[data-located]:not([data-role="user"]):not(:has(> div > .a-assistant-bubble)),
+[data-assistant-theme] .a-locate[data-located] > .a-user-bubble,
+[data-assistant-theme] .a-locate[data-located] > div > .a-assistant-bubble {
+  outline-color: color-mix(in srgb, var(--xl-mark-amber-2) 78%, var(--a-border));
+  box-shadow: inset 0 0 0 100vmax color-mix(in srgb, var(--xl-mark-amber-1) 10%, transparent);
+  transition-duration: 130ms;
+}
+.a-active { background-color: var(--a-active); }
+.a-capsule {
+  background-color: var(--a-surface);
+  border: 1px solid var(--a-border);
+  box-shadow: var(--a-shadow-capsule);
+}
+.a-capsule:focus-within { border-color: var(--a-border-strong); }
+.a-card {
+  background-color: var(--a-surface);
+  border: 1px solid var(--a-border);
+  box-shadow: var(--a-shadow-card);
+}
+.a-fade-bottom { background: var(--a-fade-bottom); }
+.a-warn {
+  background-color: var(--a-warn-bg);
+  border: 1px solid var(--a-warn-border);
+  color: var(--a-warn-text);
+}
+.a-ok-banner {
+  background-color: var(--a-ok-bg);
+  border: 1px solid var(--a-ok-border);
+  color: var(--a-ok-text);
+}
+.a-err-banner {
+  background-color: var(--a-err-bg);
+  border: 1px solid var(--a-err-border);
+  color: var(--a-err-text);
+}
+
+/* 升级提示：窄屏和横屏手机共用紧凑布局，浏览器工具栏展开时也能直接关闭。 */
+@media (width < 640px), (pointer: coarse) and (max-height: 500px) {
+  .xl-welcome {
+    max-height: 80dvh;
+    max-width: 370px;
+    padding: 0 16px;
+    overscroll-behavior: contain;
+    scroll-padding-bottom: 64px;
+
+    header {
+      display: grid;
+      grid-template-columns: auto 1fr auto;
+      align-items: center;
+      gap: 6px 8px;
+      padding-top: 16px;
+    }
+    header > div { display: contents; }
+    header svg { width: 28px; height: 28px; }
+    header span { grid-area: 1 / 3; padding-inline: 6px; }
+    h2 { grid-area: 1 / 2; font-size: 17px; }
+    header p { grid-column: 1 / -1; margin: 0; line-height: 1.5; }
+
+    .xl-welcome-domain { margin-top: 12px; padding: 10px; }
+    .xl-welcome-domain > div { gap: 4px; }
+    .xl-welcome-domain p { margin-top: 4px; }
+    & > p { margin: 12px 0 8px; }
+    ul { gap: 10px; }
+    li { gap: 8px; }
+    li > span { width: 24px; height: 24px; border-radius: 8px; }
+    li p { line-height: 1.5; }
+
+    footer {
+      position: sticky;
+      bottom: 0;
+      margin-top: 12px;
+      padding: 10px 0;
+      background-color: var(--a-surface);
+      box-shadow: 0 -6px 8px var(--a-surface);
+    }
+
+    @media (width < 360px) {
+      header { column-gap: 4px; }
+      header svg { width: 24px; height: 24px; }
+      h2 { font-size: 16px; }
+    }
+  }
+}
+
+/* 深邃暗黑模式下覆盖 highlight.js GitHub Light 默认白底，保持代码语法与正文高对比。 */
+[data-assistant-theme="dark"] pre code.hljs,
+[data-assistant-theme="dark"] .hljs {
+  background: #161618;
+  color: #e6edf3;
+}
+[data-assistant-theme="dark"] .hljs-comment,
+[data-assistant-theme="dark"] .hljs-quote { color: #8b949e; }
+[data-assistant-theme="dark"] .hljs-keyword,
+[data-assistant-theme="dark"] .hljs-selector-tag,
+[data-assistant-theme="dark"] .hljs-subst { color: #ff7b72; }
+[data-assistant-theme="dark"] .hljs-string,
+[data-assistant-theme="dark"] .hljs-doctag,
+[data-assistant-theme="dark"] .hljs-regexp { color: #a5d6ff; }
+[data-assistant-theme="dark"] .hljs-number,
+[data-assistant-theme="dark"] .hljs-literal,
+[data-assistant-theme="dark"] .hljs-variable,
+[data-assistant-theme="dark"] .hljs-template-variable,
+[data-assistant-theme="dark"] .hljs-attr { color: #79c0ff; }
+[data-assistant-theme="dark"] .hljs-title,
+[data-assistant-theme="dark"] .hljs-section,
+[data-assistant-theme="dark"] .hljs-name { color: #d2a8ff; }
+[data-assistant-theme="dark"] .hljs-built_in,
+[data-assistant-theme="dark"] .hljs-type { color: #ffa657; }
+
+/* 独立显示的 iOS 窗口由外壳统一让出刘海，底部安全区计入输入框实测高度。 */
+[data-testid="assistant-shell"] {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+[data-testid="assistant-composer-dock"] {
+  padding-bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
+}
+[data-testid="assistant-empty"] {
+  padding-bottom: calc(3rem + env(safe-area-inset-bottom, 0px));
+}
+
+.xl-center { container-type: inline-size }
+.xl-head-action { display:inline-flex; align-items:center; justify-content:center; gap:6px; width:40px; height:40px; font-size:12px; border-radius:12px }
+.xl-head-action > span { display:none }
+.xl-count { position:absolute; top:-1px; right:-3px; padding:0 4px; min-width:18px; line-height:18px; border-radius:20px; background:var(--xl-mark-amber-2); color:var(--a-primary-fg); font-size:12px }
+@container (min-width: 680px) {
+  .xl-head-action { width:auto; padding:0 11px; border:1px solid var(--a-border); background:var(--a-surface) }
+  .xl-head-action > span { display:inline }
+  .xl-count { position:static }
+}
+@container (max-width: 415px) {
+  .xl-chat-header > div:last-child { gap:0 }
+  .xl-chat-header > div:last-child button { width:34px }
+  .xl-chat-header .xl-orb-group { width:80px }
+}
+.xl-dock { width:410px; flex:none; border-left-width:1px; padding-bottom:env(safe-area-inset-bottom,0px) }
+@media (max-width:1199.98px) {
+  .xl-dock { position:absolute; inset:0; z-index:40; width:100%; padding-top:env(safe-area-inset-top,0px); border:0 }
+}
+[data-assistant-theme] :is([class*="text-[10px]"],[class*="text-[11px]"]) { font-size:12px }
+[data-assistant-theme] [data-locate-id][data-located] {
+  background: color-mix(in srgb,var(--xl-mark-amber-2) 16%,var(--a-surface));
+  outline:2px solid var(--xl-mark-amber-2); outline-offset:-2px; border-radius:12px
+}
+.xl-hit { background:color-mix(in srgb,var(--xl-mark-amber-2) 34%,transparent); color:var(--a-text); border-radius:3px }
+.xl-date { font-size:12px; display:flex; align-items:center; justify-content:center; gap:12px; margin:12px auto 16px }
+.xl-date::before, .xl-date::after { content:""; width:48px; border-top:1px solid var(--a-border-strong) }
+.xl-wave { display:flex; align-items:center; height:26px; gap:3px }
+.xl-wave i { background:var(--xl-mark-amber-2); height:22px; width:3px; border-radius:9px; animation:xl-level .64s ease-in-out infinite alternate }
+@keyframes xl-level { from {transform:scaleY(.18)} to {transform:scaleY(1)} }
+@media (prefers-reduced-motion:reduce) { .xl-wave i {animation:none} }

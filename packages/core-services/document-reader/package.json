@@ -1,0 +1,20 @@
+{
+  "name": "@personal/document-reader",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./contract": "./src/contract.ts",
+    "./context": "./src/context.ts",
+    "./tool": "./src/tool.ts",
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-tools": "0.2.1-rc.3",
+    "exceljs": "4.4.0",
+    "fflate": "0.8.4",
+    "mammoth": "1.13.1",
+    "pdfjs-dist": "6.5.438"
+  }
+}

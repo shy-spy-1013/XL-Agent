@@ -1,0 +1,67 @@
+name: xl-agent
+x-image: &image
+  build:
+    context: .
+    args:
+      INSTALL_CHROMIUM: ${INSTALL_CHROMIUM:-0}
+
+services:
+  # Docker creates missing Linux bind mounts as root. Initialize only the
+  # two mount points, never recurse through user files or run the app as root.
+  prepare-data:
+    <<: *image
+    user: "0:0"
+    network_mode: none
+    entrypoint: ["sh", "docker/prepare.sh"]
+    healthcheck:
+      disable: true
+    volumes:
+      - ./data/xiaoling:/data/xiaoling
+      - ./data/friends:/data/friends
+
+  xiaoling:
+    <<: *image
+    init: true
+    restart: unless-stopped
+    depends_on:
+      prepare-data:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${XIAOLING_PORT:-18792}:18792"
+    volumes:
+      - ./data/xiaoling:/data/xiaoling
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      XIAOLING_PORT: ${XIAOLING_PORT:-18792}
+
+  friends-gateway:
+    <<: *image
+    profiles: ["multi-user"]
+    init: true
+    restart: unless-stopped
+    depends_on:
+      prepare-data:
+        condition: service_completed_successfully
+    command: ["node", "apps/friends/src/main.ts"]
+    ports:
+      - "127.0.0.1:${FRIENDS_PORT:-18800}:18800"
+    volumes:
+      - ./data/friends:/data/friends
+    # Only pass explicit gateway inputs. Child engines get separate homes.
+    environment:
+      - FRIENDS_DATA_DIR=/data/friends
+      - FRIENDS_MAX
+      - FRIENDS_BASE_ENGINE_PORT
+      - FRIENDS_SECURE_COOKIES
+      - FRIENDS_DEEPSEEK_API_KEY
+      - WEB_ACCESS_PASSCODE
+      - WEB_ACCESS_PASSCODE_HASH
+      - XIAOLING_STT_API_KEY
+      - XIAOLING_STT_PROVIDER
+      - XIAOLING_STT_BASE_URL
+      - XIAOLING_STT_MODEL
+      - TZ
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:18800/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
