@@ -440,16 +440,16 @@ export function createPersonalMemoryToolHandlers(
 }
 
 export const ASSISTANT_SAVE_MEMORY_DESCRIPTION = [
-  '新增记忆只在用户明确要你记住时调用。长期改口用核准的 replacesId 替换，不传时间范围字段。临时例外另记，禁传 replacesId。summary 只写2～6字话题，不含金额、过敏原或结论，✓「咖啡口味」✗「喜欢燕麦拿铁少糖」。',
-  '严重过敏、用药禁忌等高危约束单独传 safetyCritical=true 和 subject，保留对象与限制原文。',
-  '相对时间保留原话，禁心算。明天传 relation=day_offset、offsetDays=1。绝对日期才填 validFrom / validUntil，模糊传 relation=uncertain，长期不填。',
+  '新增只在用户明确要你记住时调用。长期改口用核准的旧记忆replacesId替换，禁传时间范围。临时例外另记，禁传replacesId。summary限2～6字话题（默认按场景生成），禁写金额、过敏原或结论。✓「咖啡口味」✗「喜欢燕麦拿铁少糖」。',
+  '严重过敏、用药禁忌等高危约束单记，传safetyCritical=true和subject，保留对象与限制原文。',
+  '相对时间保留原话，禁心算。明天传relation=day_offset、offsetDays=1。仅绝对日期传relation=absolute，填首末日validFrom/validUntil（YYYY-MM-DD，含末日），模糊传relation=uncertain，长期不填。',
 ].join('')
 
 /** 工具目录里给模型看的简短说明（核心披露面 ≤ 600 tokens 预算内尽量短）。 */
 export const PERSONAL_MEMORY_TOOL_SPECS = [
   {
     name: SEARCH_MEMORY_TOOL,
-    description: '读取或检索长期个人记忆原文：优先传目录里的 ids 批量直读详情，也可用 query 按关键词搜索。只读。',
+    description: '只读长期个人记忆原文，优先按目录ids批读，或用query搜关键词，可选category限分类。',
     parameters: {
       ids: {
         type: 'array' as const,
@@ -493,7 +493,7 @@ export const PERSONAL_MEMORY_TOOL_SPECS = [
   },
   {
     name: FORGET_MEMORY_TOOL,
-    description: '用户明确要求忘掉或彻底放弃旧习惯时，核对原文后按精确 id 归档（软删，可撤销），禁止凭模糊关键词删除。',
+    description: '用户明确要求忘掉或彻底放弃旧习惯时，核对原文按精确id归档（可撤销软删），禁凭模糊关键词删除。',
     parameters: {
       id: { type: 'string' as const, description: '记忆 id（优先）' },
       query: { type: 'string' as const, description: '按关键词匹配（最多归档 3 条）' },

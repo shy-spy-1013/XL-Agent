@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { beijingDateOf } from '../../packages/core-services/personal-memory/src/calendar.ts'
 import type { EvalCase, EvalCaseResult } from './types.ts'
 
 export interface ScheduledEvalCase {
@@ -47,6 +48,29 @@ export function buildHeavyFirstSchedule(cases: readonly EvalCase[]): ScheduledEv
       weight: estimateCaseDispatchWeight(item),
     }))
     .sort((a, b) => b.weight - a.weight || a.index - b.index)
+}
+
+function prefixKey(item: EvalCase): string {
+  return JSON.stringify([
+    beijingDateOf(item.nowMs),
+    item.seedEmail !== undefined && item.seedEmail.connectedInitially !== false,
+    item.seedDrive !== undefined && item.seedDrive.connectedInitially !== false,
+    item.seedAce3 ?? '', item.seedAce4 ?? '',
+    item.seedMemories.slice(0, 10).map(seed => seed.key),
+  ])
+}
+
+export function buildCacheFriendlySchedule(cases: readonly EvalCase[]): ScheduledEvalCase[] {
+  const buckets = new Map<string, ScheduledEvalCase[]>()
+  for (const [index, item] of cases.entries()) {
+    const key = prefixKey(item)
+    const bucket = buckets.get(key) ?? []
+    bucket.push({ index, item, weight: estimateCaseDispatchWeight(item) })
+    buckets.set(key, bucket)
+  }
+  return [...buckets.values()]
+    .sort((a, b) => b.length - a.length)
+    .flatMap(bucket => bucket.sort((a, b) => b.weight - a.weight || a.index - b.index))
 }
 
 export function isRateLimitErrorMessage(msg: string | undefined): boolean {
@@ -203,7 +227,7 @@ export async function runCasesInWorkerPool(options: WorkerPoolOptions): Promise<
 
   const workerCount = Math.max(1, Math.min(Math.trunc(options.concurrency), cases.length))
   const tempDir = mkdtempSync(join(tmpdir(), 'xiaoling-eval-pool-'))
-  const queue = buildHeavyFirstSchedule(cases)
+  const queue = buildCacheFriendlySchedule(cases)
   const results = new Array<EvalCaseResult>(cases.length)
   const activeChildren = new Set<ChildProcess>()
   let cursor = 0
@@ -231,67 +255,58 @@ export async function runCasesInWorkerPool(options: WorkerPoolOptions): Promise<
   process.once('SIGINT', onSigInt)
   process.once('SIGTERM', onSigTerm)
 
+  const runOne = async (next: ScheduledEvalCase): Promise<void> => {
+    const waitBeforeStart = cooldownUntil - Date.now()
+    if (waitBeforeStart > 0) {
+      await sleep(waitBeforeStart)
+    }
+    if (aborted) return
+
+    const attempt = () => runWorkerAttempt({
+      cliScriptPath: options.cliScriptPath,
+      item: next.item,
+      outFile: join(tempDir, `${next.item.id}-${++attemptSeq}.json`),
+      stubMode: options.stubMode,
+      providerId: options.providerId,
+      modelId: options.modelId,
+      materialRetentionTurns: options.materialRetentionTurns,
+      compactionSoftTokens: options.compactionSoftTokens,
+      activeChildren,
+    })
+    let res = await attempt()
+    if (!options.stubMode && !aborted) {
+      for (let retryIdx = 0; retryIdx < RATE_LIMIT_RETRY_DELAYS_MS.length; retryIdx += 1) {
+        if (!isRateLimitErrorMessage(res.error)) break
+        const baseDelay = RATE_LIMIT_RETRY_DELAYS_MS[retryIdx]!
+        const jitter = Math.floor(Math.random() * 3_000)
+        const delayMs = baseDelay + jitter
+        cooldownUntil = Math.max(cooldownUntil, Date.now() + delayMs)
+        options.onRateLimitRetry?.(next.item.id, retryIdx + 1, RATE_LIMIT_RETRY_DELAYS_MS.length, delayMs)
+        const remaining = cooldownUntil - Date.now()
+        if (remaining > 0) await sleep(remaining)
+        if (aborted) break
+        res = await attempt()
+      }
+    }
+
+    results[next.index] = res
+    completedCount += 1
+    options.onCaseDone?.(completedCount, cases.length, res)
+  }
+
   const runWorkerLoop = async (): Promise<void> => {
-    while (!aborted) {
-      const next = queue[cursor]
-      if (next === undefined) return
-      cursor += 1
-
-      const waitBeforeStart = cooldownUntil - Date.now()
-      if (waitBeforeStart > 0) {
-        await sleep(waitBeforeStart)
-      }
-      if (aborted) return
-
-      const outFileForAttempt = () => {
-        attemptSeq += 1
-        return join(tempDir, `${next.item.id}-${attemptSeq}.json`)
-      }
-
-      let res = await runWorkerAttempt({
-        cliScriptPath: options.cliScriptPath,
-        item: next.item,
-        outFile: outFileForAttempt(),
-        stubMode: options.stubMode,
-        providerId: options.providerId,
-        modelId: options.modelId,
-        materialRetentionTurns: options.materialRetentionTurns,
-        compactionSoftTokens: options.compactionSoftTokens,
-        activeChildren,
-      })
-
-      if (!options.stubMode && !aborted) {
-        for (let retryIdx = 0; retryIdx < RATE_LIMIT_RETRY_DELAYS_MS.length; retryIdx += 1) {
-          if (!isRateLimitErrorMessage(res.error)) break
-          const baseDelay = RATE_LIMIT_RETRY_DELAYS_MS[retryIdx]!
-          const jitter = Math.floor(Math.random() * 3_000)
-          const delayMs = baseDelay + jitter
-          cooldownUntil = Math.max(cooldownUntil, Date.now() + delayMs)
-          options.onRateLimitRetry?.(next.item.id, retryIdx + 1, RATE_LIMIT_RETRY_DELAYS_MS.length, delayMs)
-          const remaining = cooldownUntil - Date.now()
-          if (remaining > 0) await sleep(remaining)
-          if (aborted) break
-          res = await runWorkerAttempt({
-            cliScriptPath: options.cliScriptPath,
-            item: next.item,
-            outFile: outFileForAttempt(),
-            stubMode: options.stubMode,
-            providerId: options.providerId,
-            modelId: options.modelId,
-            materialRetentionTurns: options.materialRetentionTurns,
-            compactionSoftTokens: options.compactionSoftTokens,
-            activeChildren,
-          })
-        }
-      }
-
-      results[next.index] = res
-      completedCount += 1
-      options.onCaseDone?.(completedCount, cases.length, res)
+    while (!aborted && cursor < queue.length) {
+      await runOne(queue[cursor++]!)
     }
   }
 
   try {
+    if (!options.stubMode && workerCount > 1 && queue.length > 1) {
+      // 热身题也是正式结果。最大桶全为重题时直接并发，不重复跑题。
+      const largest = prefixKey(queue[0]!.item)
+      const warmup = queue.findLastIndex(({ item }) => !item.tags.includes('heavy') && prefixKey(item) === largest)
+      if (warmup >= 0) await runOne(queue.splice(warmup, 1)[0]!)
+    }
     const workers = Array.from({ length: workerCount }, () => runWorkerLoop())
     await Promise.all(workers)
   } finally {

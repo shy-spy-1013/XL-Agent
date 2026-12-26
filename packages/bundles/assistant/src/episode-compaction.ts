@@ -120,8 +120,8 @@ export function buildAssistantCompactionPrompt(input: {
     '【合并与去重规则】',
     '- 若待压缩对话延续了既有事件卡中的同一话题并产生新进展，请放进 "update" 原地更新对应 id，不要在 "create" 中重复建卡。',
     COMPACTION_MERGE_RULE,
-    '- 每个讨论段都要覆盖。create/update 逐卡填写 sourceRanges，示例 [1,2] 须替换为实际段号，逐段照抄，禁止用大区间跨段概括。不同话题分卡。',
-    '- 仅寒暄或无新信息的重复可填 ignored:[{"range":[首序号,末序号],"reason":"具体理由"}]。首次压缩或有决策、金额、方案取舍绝不能空提炼。',
+    '- 含实质信息（决策、金额、预算、否决、人名、编号、日期等）的段必须覆盖到 create/update。纯闲聊流水账可省略不写，不必逐条枚举 ignored。create/update 逐卡填写 sourceRanges，示例 [1,2] 须替换为实际段号，逐段照抄，禁止用大区间跨段概括。不同话题分卡。',
+    '- 仅寒暄或无新信息的重复可填 ignored:[{"range":[首序号,末序号],"reason":"具体理由"}]。绝不能空提炼。',
     '- 预算硬顶、否决、要求、决定必须另填 constraints:[{"kind":"budget|veto|requirement|decision 四选一","content":"逐字引用用户完整约束短句","sourceSeq":本段首序号}]。只填新增，旧约束默认继承。',
     '- 仅 update 且用户明确推翻才填 supersede:[{"id":"旧约束编号","supersededBySeq":真人原话首序号}]。改预算须同时添加包含新金额的 budget。严禁从回复推断。',
     '- 若讨论涉及用户上传的长文档或压缩包，请在 detail 的精确信息中写明文件名与关键数据（不要抄大段附件原文）；模型后续仍可通过 read_attachment 重读原文。',
@@ -422,12 +422,18 @@ function readConstraintDelta(entry: Record<string, unknown>, turns: EpisodeTurn[
   return { constraints, supersede }
 }
 
-function canIgnore(turn: EpisodeTurn): boolean {
+export function canIgnore(turn: EpisodeTurn): boolean {
   const evidence = /选[择定中A-Za-z一二三]|放弃|改用|定了|保留|报价|成本|预算|金额|费用|方案|取舍|排除|否决|决定|确定|批准|选用|上限|下限|必须|不要|禁止|不能|改为|恢复|同意|就按|就选|拍板|[¥￥$]|[\d一二三四五六七八九十百千万]+\s*(?:元|块|万|亿|美元|人民币)|budget|veto|decid/iu
-  return !evidence.test(turn.userText + '\n' + turn.reply)
+  const text = turn.userText + '\n' + turn.reply
+  return !evidence.test(text)
+    && !/[A-Za-z]{1,4}-?\d{2,}/u.test(text)
+    && !/\d{4}[-/年]\d{1,2}|下周|月底|下月初|明天|后天|周[一二三四五六日天]|点半|\d+\s*点/u.test(text)
+    && !/师傅|工长|店长|房东|销售|经理|医生|老师|爸妈|父母|老婆|老公|女儿|儿子/u.test(text)
+    && !/硬顶|封顶|红线|绝对不|绝不|严禁|不考虑|不装|不订|不吃|过敏/u.test(text)
+    && !/https?:\/\//iu.test(text)
 }
 
-/** 对照实际 surface 上的轮次白名单逐项验收。保留通过的增量，只重发未覆盖的轮次。 */
+/** 对照实际 surface 上的轮次白名单逐项验收。保留通过的增量，只接受未覆盖轮次的补充。 */
 export function validateEpisodeCoverage(
   rawText: string,
   existing: readonly AssistantSessionEpisode[],
@@ -459,7 +465,7 @@ export function validateEpisodeCoverage(
       const ranges = new Set<EpisodeTurn>()
       for (const r of raw.sourceRanges) {
         const turn = allowed.get(JSON.stringify(r))
-        if (turn) ranges.add(turn)
+        if (turn && !covered.has(turn)) ranges.add(turn)
       }
       if (ranges.size !== raw.sourceRanges.length) {
         error = '来源重复或越界'
@@ -503,13 +509,10 @@ export function validateEpisodeCoverage(
     covered.add(t)
   }
   if (!value.create.length && !value.update.length) {
-    if (!existing.length) return invalid('首次压缩不能空提炼')
-    // 整段均不成卡时，仅放行明确的社交用语，不能靠给每一轮填「闲聊」绕过校验。
-    for (const t of covered) {
-      if (!/^(?:早安|晚安|早上好|下午好|晚上好|你好|您好|谢谢|多谢|再见|拜拜|hi|hello|thanks)[啊呀啦哦！!。.，,\s]*$/iu.test(t.userText)) covered.delete(t)
-    }
+    return invalid(error ?? (existing.length ? '不能空提炼' : '首次压缩不能空提炼'))
   }
-  const missing = turns.filter(t => !covered.has(t))
+  // 有显式违规时不能把被拒的来源当作无害闲聊跳过。
+  const missing = turns.filter(t => !covered.has(t) && (error !== undefined || !canIgnore(t)))
   return { value, missing, error: error ?? (missing.length ? '有未覆盖的讨论段' : undefined) }
 }
 

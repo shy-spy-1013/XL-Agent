@@ -674,6 +674,8 @@ export interface RubricCriterion {
 }
 
 export interface EvalCase {
+  readonly enableUserReaction?: boolean
+  readonly compactionSoftTokens?: number
   readonly id: string
   readonly title: string
   readonly suite: EvalSuiteKind
@@ -762,7 +764,19 @@ export interface ExtractionStepRecord {
   readonly reason?: string
 }
 
+export type EvalPurposeKey = 'main_chat' | 'compaction' | 'memory_extract' | 'user_reaction' | 'mail_classifier' | 'worker' | 'other'
+
+export interface EvalPurposeUsage {
+  callCount: number
+  inputTokens: number
+  uncachedInputTokens: number
+  cacheReadTokens: number
+  outputTokens: number
+  estimatedCny: number
+}
+
 export interface EvalUsageSummary {
+  readonly byPurpose?: Partial<Record<EvalPurposeKey, EvalPurposeUsage>>
   /** 总输入 token = uncachedInputTokens + cacheReadTokens。 */
   readonly inputTokens: number
   /** 未命中缓存的输入 token（与 cacheReadTokens 互斥，按真实适配器口径统计）。 */
@@ -828,6 +842,8 @@ export interface EvalCaseOutcome {
   readonly oldTurnsShadowed: boolean
   readonly surfaceNodeCountAfterLastStep: number
   readonly systemPrompts: readonly string[]
+  /** 每一步主对话实际收到的系统提示与运行时更新。旧结果无此字段。 */
+  readonly effectivePrompts?: readonly string[]
   readonly turnMetrics?: readonly TurnMetricRecord[]
   readonly peakContextTokens?: number
   readonly compactionCount?: number
@@ -958,6 +974,7 @@ export interface EvalRunArtifact {
   readonly excludedHeavy: boolean
   readonly results: readonly EvalCaseResult[]
   readonly experimentConfig?: {
+    readonly tier?: 'fast' | 'standard' | 'full'
     readonly suiteTag?: string
     readonly materialRetentionTurns?: number
     readonly compactionSoftTokens?: number

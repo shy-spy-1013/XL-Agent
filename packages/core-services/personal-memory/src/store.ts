@@ -69,6 +69,7 @@ export interface PersonalMemoryRow {
 }
 
 export interface SaveMemoryInput {
+  readonly id?: string
   sources?: readonly MemoryEvidence[]
   nature?: MemoryNature
   /** 模型看到的原条，写锁内再次核实，避免用过时正文覆盖用户编辑。 */
@@ -866,6 +867,7 @@ export class PersonalMemoryStore {
   }
 
   private insertRow(input: {
+    id?: string
     content: string
     summary: string
     summarySource: PersonalMemorySummarySource
@@ -892,7 +894,7 @@ export class PersonalMemoryStore {
     validUntil?: string | null
     timeUncertain?: boolean
   }): PersonalMemoryRow {
-    const id = `pmem_${randomBytes(6).toString('hex')}`
+    const id = input.id ?? `pmem_${randomBytes(6).toString('hex')}`
     this.db
       .prepare(
         `INSERT INTO personal_memories(
@@ -944,6 +946,10 @@ export class PersonalMemoryStore {
    * 真正的判定必须在 `BEGIN IMMEDIATE` 之后——否则两个并发写会各自看到 19 条、各插一条，突破 20。
    */
   save(input: SaveMemoryInput): SaveMemoryResult {
+    const id = input.id
+    if (id !== undefined && (typeof id !== 'string' || !/^pmem_[0-9a-f]{12}$/u.test(id))) {
+      throw new Error('记忆 ID 格式不合法，须为 pmem_ 加 12 位小写十六进制字符')
+    }
     if (!isCategory(input.category)) {
       throw new Error(`记忆分类不合法：只能是 ${PERSONAL_MEMORY_CATEGORIES.join(' / ')}`)
     }
@@ -994,6 +1000,7 @@ export class PersonalMemoryStore {
 
     this.db.exec('BEGIN IMMEDIATE')
     try {
+      if (id !== undefined && this.get(id) !== undefined) throw new Error('记忆 ID 已存在，不能重复保存')
       let replacedId: string | null = null
       let inheritedPinnedSource: PersonalMemoryPinnedSource | null = pinned ? requestedPinSource : null
       let inheritedBlocked = false
@@ -1145,6 +1152,7 @@ export class PersonalMemoryStore {
       }
 
       const row = this.insertRow({
+        id,
         content: prepared.text,
         summary: effectiveSummary.summary,
         summarySource: effectiveSummary.summarySource,

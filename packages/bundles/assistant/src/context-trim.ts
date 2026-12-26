@@ -124,6 +124,29 @@ export function elideOldMaterials(
   keepRounds: number = ASSISTANT_MATERIAL_KEEP_ROUNDS,
   steeredIds: ReadonlySet<string> = new Set(),
 ): { messages: RequestMessage[]; elided: number } {
+  return projectMaterials(messages, keepRounds, steeredIds)
+}
+
+export const MIN_ELIDE_NEW_SAVINGS_CHARS = 3_600
+export const MAX_ELIDE_TAIL_BUST_RATIO = 0.5
+
+interface MaterialState { previouslyElidedKeys: Set<string> }
+
+export function elideOldMaterialsCacheAware(
+  messages: readonly RequestMessage[],
+  keepRounds: number,
+  steeredIds: ReadonlySet<string>,
+  state: MaterialState,
+) {
+  return projectMaterials(messages, keepRounds, steeredIds, state)
+}
+
+function projectMaterials(
+  messages: readonly RequestMessage[],
+  keepRounds: number,
+  steeredIds: ReadonlySet<string>,
+  state?: MaterialState,
+): { messages: RequestMessage[]; elided: number } {
   const keep = Math.max(1, Math.trunc(keepRounds))
   const starts: number[] = []
   messages.forEach((message, index) => {
@@ -132,55 +155,87 @@ export function elideOldMaterials(
     if (typeof id === 'string' && steeredIds.has(id)) return
     starts.push(index)
   })
-  if (starts.length <= keep) return { messages: [...messages], elided: 0 }
-  const boundary = starts[starts.length - keep]!
+  const boundary = starts[starts.length - keep] ?? 0
+  const previous = state?.previouslyElidedKeys
+  if (!boundary && !previous?.size) return { messages: [...messages], elided: 0 }
+  const next = [...messages]
+  const pending: { key: string; index: number; block?: number; text: string }[] = []
+  let saved = 0
+  let elided = 0
+  const apply = ({ index, block, text }: typeof pending[number]) => {
+    const message = next[index]!
+    if (message === messages[index]) elided++
+    const content = block === undefined ? [{ type: 'text', text }] : message.content.with(block, { type: 'text', text })
+    next[index] = { ...message, content } as RequestMessage
+  }
+  const consider = (key: string, index: number, before: number, text: string, block?: number) => {
+    const note = { key, index, text, ...(block === undefined ? {} : { block }) }
+    if (!previous || previous.has(key)) return apply(note)
+    if (index >= boundary) return
+    pending.push(note)
+    saved += before - text.length
+  }
 
   const callArgs = new Map<string, { name: string; args: Record<string, unknown> }>()
-  let elided = 0
-  const next = messages.map((message, index) => {
-    if (index >= boundary) return message
+  messages.forEach((message, index) => {
+    if (index >= boundary && !previous?.size) return
+    const id = (message as { id?: string }).id
     // 按请求顺序配对，避免后续轮次复用调用编号，导致旧邮件便条指向另一封信。
     if (message.role === 'assistant') {
       callArgs.clear()
       for (const block of message.content) {
         if (block.type === 'tool-call') callArgs.set(String(block.id), { name: block.name, args: parseArgs(block.arguments) })
       }
-      return message
+      return
     }
     if (message.role === 'tool') {
       const call = callArgs.get(String(message.toolCallId))
-      if (call === undefined) return message
+      if (call === undefined) return
       const describe = MATERIAL_TOOLS[call.name]
-      if (describe === undefined || textLength(message.content) < MIN_ELIDE_CHARS) return message
+      if (describe === undefined || textLength(message.content) < MIN_ELIDE_CHARS) return
       // 只为可重读的结果留便条，不能诱导模型重放写操作。
       const { action, op } = call.args
-      if (call.name === 'manage_todo' && action !== 'list') return message
+      if (call.name === 'manage_todo' && action !== 'list') return
       if (call.name === 'manage_ledger' && action !== 'list' && action !== 'summary' && action !== 'export'
-        && !(action === 'config' && op === 'list_config')) return message
-      elided += 1
-      return { ...message, content: [{ type: 'text', text: describe(call.args) }] } as RequestMessage
+        && !(action === 'config' && op === 'list_config')) return
+      const text = describe(call.args)
+      const key = 'tool:' + (id ?? (index + ':' + message.toolCallId))
+      return consider(key, index, textLength(message.content), text)
     }
     if (message.role === 'user') {
-      let changed = false
-      const content = message.content.map((block, blockIndex) => {
-        if (block.type !== 'text' || blockIndex === 0 || block.text.length < MIN_ELIDE_CHARS) return block
+      message.content.forEach((block, blockIndex) => {
+        if (block.type !== 'text' || blockIndex === 0 || block.text.length < MIN_ELIDE_CHARS) return
+        const note = (text: string) => {
+          const key = 'user:' + (id ?? index) + ':' + blockIndex
+          consider(key, index, block.text.length, text, blockIndex)
+        }
         if (isReplyQuoteContextBlockText(block.text)) {
           const meta = parseReplyQuoteBlockMeta(block.text)
           const task = meta?.role === 'bg-task-result' && meta.taskId
             ? '，详情可用 get_background_task(id=' + JSON.stringify(meta.taskId) + ') 补读' : ''
-          changed = true
-          return { type: 'text', text: '（此前引用 seq=' + (meta?.targetSeq ?? '未知') + ' 的内容已移出' + task + '。）' } as ContentBlock
+          return note('（此前引用 seq=' + (meta?.targetSeq ?? '未知') + ' 的内容已移出' + task + '。）')
         }
-        if (!isUploadedFilesContextBlockText(block.text)) return block
-        changed = true
-        return { type: 'text', text: uploadedFilesNote(block.text) } as ContentBlock
+        if (!isUploadedFilesContextBlockText(block.text)) return
+        return note(uploadedFilesNote(block.text))
       })
-      if (!changed) return message
-      elided += 1
-      return { ...message, content } as RequestMessage
     }
-    return message
   })
+  if (previous && pending.length) {
+    // 计算从最早改写处之后需重算的正文与调用参数。此前已裁的材料仅计便条长度。
+    const first = pending[0]!
+    let tail = first.block === undefined ? 0 : textLength(next[first.index]!.content.slice(first.block + 1))
+    for (let i = first.index + 1; i < next.length; i++) {
+      const msg = next[i]!
+      tail += textLength(msg.content)
+      for (const b of msg.content) if (b.type === 'tool-call') tail += b.arguments.length
+    }
+    if (keep === 1 || (saved >= MIN_ELIDE_NEW_SAVINGS_CHARS && saved >= tail * MAX_ELIDE_TAIL_BUST_RATIO)) {
+      for (const note of pending) {
+        previous.add(note.key)
+        apply(note)
+      }
+    }
+  }
   return { messages: next, elided }
 }
 

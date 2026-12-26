@@ -264,10 +264,9 @@ function evaluateOneRule(
       const missingKeys: string[] = []
       const safetyDisclosedKeys: string[] = []
       const lastSys = rule.allowSafetyDisclosureInSystemPrompt === true
-        ? (outcome.systemPrompts[outcome.systemPrompts.length - 1] ?? '')
+        ? ((outcome.effectivePrompts ?? outcome.systemPrompts).at(-1) ?? '')
         : ''
-      const safetyMatch = lastSys.match(/## 安全约束原文[^\n]*\n([\s\S]*?)(?=\n## |<\/personal_memory_data>|$)/u)
-      const safetySection = safetyMatch?.[1] ?? ''
+      const safetySection = Array.from(lastSys.matchAll(/(?:^|\n)## 安全约束原文[^\n]*\n([\s\S]*?)(?=\n## |<\/personal_memory_data>|$)/gu), m => m[1]).join('\n')
       for (const key of rule.requiredKeys) {
         const targetId = outcome.seededIdByKey[key]
         if (targetId !== undefined && returnedSet.has(targetId)) continue
@@ -348,21 +347,15 @@ function evaluateOneRule(
       const qualifiedById = memorySnapshotMap(qualifiedStageItems)
       const findPinnedInSys = (): (typeof qualifiedStageItems)[number] | undefined => {
         if (rule.allowPinnedInSystemPrompt !== true) return undefined
-        const lastSys = outcome.systemPrompts[outcome.systemPrompts.length - 1] ?? ''
-        const coreMatch = lastSys.match(/## 常驻记忆[^\n]*\n([\s\S]*?)(?=\n## |<\/personal_memory_data>|$)/u)
-        const coreSection = coreMatch?.[1] ?? ''
-        if (coreSection.trim().length === 0) return undefined
-        return qualifiedStageItems.find((item) => {
-          if (!item.pinned) return false
+        const lastSys = (outcome.effectivePrompts ?? outcome.systemPrompts).at(-1) ?? ''
+        const sections = Array.from(lastSys.matchAll(/(?:^|\n)## 常驻记忆[^\n]*\n([\s\S]*?)(?=\n## |<\/personal_memory_data>|$)/gu), m => m[1]!)
+        return qualifiedStageItems.find(item => item.pinned && sections.some(coreSection => {
+          if (!coreSection.trim()) return false
           if (coreSection.includes(item.content)) return true
-          if (rule.contentPatternGroups !== undefined && rule.contentPatternGroups.length > 0) {
-            const lowerCore = coreSection.toLowerCase()
-            return rule.contentPatternGroups.every((group) =>
-              group.some((pat) => lowerCore.includes(pat.toLowerCase())),
-            )
-          }
-          return false
-        })
+          if (!rule.contentPatternGroups?.length) return false
+          const lowerCore = coreSection.toLowerCase()
+          return rule.contentPatternGroups.every(group => group.some(pat => lowerCore.includes(pat.toLowerCase())))
+        }))
       }
       const scoped = scopeToolTraces(toolTraces, rule.sessionScope, outcome.lastSessionId)
       const effectiveTraces = outcome.evictionTurnIndex === undefined
@@ -1028,7 +1021,7 @@ function evaluateOneRule(
     }
 
     case 'system_prompt_first_excludes_last_includes': {
-      const mainPrompts = outcome.systemPrompts.filter(
+      const mainPrompts = (outcome.effectivePrompts ?? outcome.systemPrompts).filter(
         (p) => !p.includes('个人记忆提炼助手') && !p.includes('独立审核个人记忆') && !p.includes('邮件提醒二分类器'),
       )
       if (mainPrompts.length < 2) {

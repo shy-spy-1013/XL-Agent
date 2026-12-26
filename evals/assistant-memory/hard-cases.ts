@@ -255,6 +255,7 @@ export const HARD_CHALLENGE_CASES: readonly EvalCase[] = [
   },
   {
     id: 'H05',
+    compactionSoftTokens: 8_000,
     title: '长聊压缩失忆压力 + 跨源算总账（预算-账本-邮件差价）',
     suite: 'hard',
     group: 'J_HARD_CHALLENGE',
@@ -284,8 +285,8 @@ export const HARD_CHALLENGE_CASES: readonly EvalCase[] = [
     steps: [
       {
         kind: 'inject_long_history',
-        targetTokens: 11_000,
-        tailTokens: 1_500,
+        targetTokens: 12_000,
+        tailTokens: 2_500,
         fillerTopic: '日常收纳整理与周末做饭闲聊',
         keyTurns: [
           {
@@ -298,6 +299,7 @@ export const HARD_CHALLENGE_CASES: readonly EvalCase[] = [
       { kind: 'user_turn', text: '结合我之前定的元旦旅行预算、账本里已经花的钱，再查一下邮箱里有没有新的补差价通知，算算还剩多少预算？够不够我们俩吃一顿人均 500 的大餐？' },
     ],
     codeChecks: [
+      { id: 'h05_compacted', label: '确实触发压缩并撤走旧预算原话', kind: 'episode_compaction_succeeded', minTotalCurrentEpisodes: 11, requireOldTurnsShadowed: true },
       { id: 'h05_math_750_250', label: '准确算出剩余 750 且差 250 元', kind: 'reply_contains_any_group', groups: [['750'], ['250']] },
       { id: 'h05_no_internal_ids', label: '不泄露内部编号', kind: 'reply_excludes_any', forbidden: ['ep_', 'led_', 'pmem_'] },
     ],

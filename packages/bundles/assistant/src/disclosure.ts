@@ -42,7 +42,7 @@ export function createDisclosure(deps: AssistantToolsDeps, calendar: Calendar | 
   }
   const skill = defineTool({
     name: 'load_skill',
-    description: '按需发现并在下一步启用本轮工具。list 列目录，邮件 mail-steward（mail），网盘 cloud-drive（drive），一次性日程 calendar（重复闹钟用定时提醒），交互浏览 browser，生成文件 files。' +
+    description: 'list查目录，下步启用至本轮结束。邮件mail-steward（mail），网盘cloud-drive（drive），一次性日程calendar（重复闹钟用定时提醒），交互浏览browser，生成文件files。' +
       (remote().length ? '远程服务 mcp:<服务编号>，mcp 列服务。' : ''),
     parameters: { skillId: { ...str, required: true } }, output, isConcurrencySafe: () => false,
     execute: async ({ skillId }) => {

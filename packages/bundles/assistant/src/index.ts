@@ -1,3 +1,4 @@
+import { historyReplaceMarker, memorySnapshot, memoryDelta, type MemorySnapshot } from './runtime-delta.ts'
 import { buildSkillWorkerPrompt } from './prompt.ts'
 import { createDisclosure, layerTwo } from './disclosure.ts'
 import type { AssistantCalendarService } from '@personal/assistant-calendar'
@@ -64,7 +65,7 @@ import {
   type EpisodeStatusInput,
   type UpdateEpisodeInput,
 } from './episode-store.ts'
-import { dropOldestForFallback, elideOldMaterials, resolveMaterialKeepRounds, steeredUserMessageIds } from './context-trim.ts'
+import { dropOldestForFallback, elideOldMaterialsCacheAware, resolveMaterialKeepRounds, steeredUserMessageIds } from './context-trim.ts'
 import { buildAssistantSystemPrompt, buildBackgroundTaskSystemPrompt, MEMORY_UNAVAILABLE } from './prompt.ts'
 import type { AssistantBrowserService } from '@personal/assistant-browser'
 import { coarsePhaseLabel, friendlyToolProgressText, DEFAULT_BG_TASK_TIMEOUT_MS, type TaskDispatchReceipt, type WorkerResearchOptions } from '@personal/assistant-tasks/contract'
@@ -245,6 +246,7 @@ export class AssistantBundleService {
   markTurnTainted(sessionId: string) { this.liveGuards.get(sessionId)?.() }
 
   private readonly sessionEventReaders = new Map<string, () => readonly { type: string; data?: unknown }[]>()
+  readonly requestCaches = new Map<string, { previouslyElidedKeys: Set<string>; delta: () => string }>()
   readonly dispatchTurns = new Map<string, DispatchTurn>()
   private readonly workerSpecs = new Map<string, BackgroundTaskWorkerSpec & { run: WorkerResearch }>()
   private deps: AssistantRuntimeDeps = {}
@@ -578,8 +580,6 @@ export class AssistantBundleService {
     const allTools = createAssistantTools(toolDeps)
     const disclosure = workerSpec === undefined ? createDisclosure(toolDeps, this.deps.assistantCalendar) : undefined
     const scopedTools = disclosure ? [...allTools.filter(t => !layerTwo(t.name)), disclosure.skill] : allTools
-    let directory: string | undefined
-    let skillsDirectory: string | undefined
     let scopedToolDisposers: Array<() => void> = []
     let connectorToolDisposers: Array<() => void> = []
     let limitHit = false
@@ -671,8 +671,6 @@ export class AssistantBundleService {
     }
     const resetTurnToolLimit = (rearmTools: boolean): void => {
       disclosure?.reset()
-      directory = undefined
-      skillsDirectory = undefined
       convergenceGuard = undefined
       pendingConvergenceSteering = undefined
       this.stepSteering.delete(sessionId)
@@ -819,10 +817,70 @@ export class AssistantBundleService {
 
     const recalledTurns = new Set<number>()
     const promotedTurns = new Set<number>()
-    let frozenMemoryRevision = -1
-    let frozenMemory: ProgressivePromptResult | null = null
-    let frozenReplaceGeneration = agent.session.surface.replaceGeneration
-    let frozenDay = beijingDateOf(this.now())
+    let frozenMemoryBaseline: MemorySnapshot | undefined
+    let latest: MemorySnapshot | undefined
+    let cachedMemoryDelta = ''
+    let frozenSystem: string | undefined
+    let frozenDay = ''
+    let frozenHistoryMarker = ''
+    let frozenConnectorsL1 = ''
+    let frozenSkillsL1 = ''
+    let turnDelta: string | undefined
+    const seenNew = new Set<string>()
+    const session = agent.session as Session
+    const connectors = () => this.deps.assistantConnectors?.buildL1Directory() ?? ''
+    const skills = () => this.deps.assistantSkills?.buildL1Directory() ?? ''
+    const notice = (memory: ProgressivePromptResult) => {
+      if (!memory.coreItems.length) return
+      try {
+        const events = session.ownEvents()
+        const turn = personalMemoryTurnOfEvents(events, 'current')
+        if (turn !== null && recalledTurns.has(turn)) return
+        if (turn !== null) recalledTurns.add(turn)
+        appendPluginRecord(session, PERSONAL_MEMORY_NOTICE_RECORD_TYPE, buildPersonalMemoryNoticePayload({
+          events, kind: 'recalled', items: memory.coreItems, turnSource: 'current', now: this.now(),
+        }))
+      } catch {
+        // 轻提示写入失败不影响模型请求。
+      }
+    }
+    const unavailableDelta = '开局记忆快照不可核实，严禁按旧内容作答。' + MEMORY_UNAVAILABLE
+      + '健康核对：开局完整载入声明作废，必须先用 search_memory 分批查全健康、饮食、过敏和医嘱原文，无法核实时如实说明。'
+    const buildDelta = () => {
+      const parts: string[] = []
+      const pm = this.getPersonalMemory()
+      if (pm && frozenMemoryBaseline) {
+        try {
+          const current = memorySnapshot(pm, latest)
+          notice(current.promptResult)
+          if (current !== latest) {
+            cachedMemoryDelta = memoryDelta(frozenMemoryBaseline, current, seenNew)
+            latest = current
+          }
+          if (cachedMemoryDelta) parts.push(cachedMemoryDelta)
+        } catch {
+          parts.push(unavailableDelta)
+        }
+      } else if (frozenMemoryBaseline) {
+        parts.push(unavailableDelta)
+      }
+      const directory = connectors()
+      const cards = skills()
+      if (directory !== frozenConnectorsL1) parts.push('最新外部连接（覆盖开局目录）', directory || '无可用连接')
+      if (cards !== frozenSkillsL1) parts.push('最新流程卡（覆盖开局目录）', cards || '无可用流程卡')
+      return parts.join('\n')
+    }
+    const cache = {
+      previouslyElidedKeys: new Set<string>(),
+      delta: () => turnDelta ??= buildDelta(),
+    }
+    this.requestCaches.set(sessionId, cache)
+    agent.ctx.effect(() => () => {
+      if (this.requestCaches.get(sessionId) === cache) this.requestCaches.delete(sessionId)
+    }, 'assistant request cache cleanup')
+    let workerMemory: ProgressivePromptResult | undefined
+    let workerRevision = -1
+    let workerDay = ''
     let lastKeywordCheckedUserSeq = -1
     agent.ctx.systemPrompt.section({
       name: 'assistant:complete-prompt',
@@ -832,53 +890,29 @@ export class AssistantBundleService {
       text: () => {
         if (workerSpec?.skillWorker) return buildSkillWorkerPrompt(workerSpec.skillWorker, new Date(this.now()))
         const pm = workerSpec?.briefing ? undefined : this.getPersonalMemory()
-        const session = agent.session as Session
         const now = this.now()
-        let memoryPromptSection: ProgressivePromptResult | string = MEMORY_UNAVAILABLE
-        if (pm !== undefined) {
-          try {
-            const currentReplaceGeneration = session.surface.replaceGeneration
-            const today = beijingDateOf(now)
-            const currentMemoryRevision = pm.getMutationRevision()
-            if (
-              frozenMemory === null || currentReplaceGeneration !== frozenReplaceGeneration
-              || today !== frozenDay || currentMemoryRevision !== frozenMemoryRevision
-            ) {
-              frozenMemory = pm.buildProgressivePromptSection({ workspaceId: null })
-              frozenReplaceGeneration = currentReplaceGeneration
-              frozenDay = today
-              // 构建期间可能释放过期常驻并补位，快照对应的是完成后的版本。
-              frozenMemoryRevision = pm.getMutationRevision()
-            }
-            memoryPromptSection = frozenMemory
-            if (workerSpec === undefined && frozenMemory.coreItems.length > 0) {
-              const turn = personalMemoryTurnOfEvents(session.ownEvents(), 'current')
-              if (turn === null || !recalledTurns.has(turn)) {
-                if (turn !== null) recalledTurns.add(turn)
-                try {
-                  appendPluginRecord(
-                    session,
-                    PERSONAL_MEMORY_NOTICE_RECORD_TYPE,
-                    buildPersonalMemoryNoticePayload({
-                      events: session.ownEvents(),
-                      kind: 'recalled',
-                      items: frozenMemory.coreItems,
-                      turnSource: 'current',
-                      now: this.now(),
-                    }),
-                  )
-                } catch {
-                  // 轻提示写入失败不影响本轮提示词组装。
-                }
-              }
-            }
-          } catch {
-            // 快照可能已撤销、过期或漏掉新禁忌。显式降级，下一次装配重新读取。
-            frozenMemory = null
-            memoryPromptSection = MEMORY_UNAVAILABLE
-          }
+        const today = beijingDateOf(now)
+        const marker = historyReplaceMarker(session.ownEvents())
+        if (marker !== frozenHistoryMarker) {
+          cache.previouslyElidedKeys.clear()
+          frozenHistoryMarker = marker
+          frozenSystem = undefined
+          workerMemory = undefined
         }
+        let memoryPromptSection: ProgressivePromptResult | string = MEMORY_UNAVAILABLE
         if (workerSpec !== undefined) {
+          if (pm) {
+            try {
+              if (!workerMemory || workerDay !== today || workerRevision !== pm.getMutationRevision()) {
+                workerMemory = pm.buildProgressivePromptSection({ workspaceId: null })
+                workerRevision = pm.getMutationRevision()
+                workerDay = today
+              }
+              memoryPromptSection = workerMemory
+            } catch {
+              workerMemory = undefined
+            }
+          }
           if (workerSpec.briefing) return [
             '你是晓灵自然口语晨报的内部筛选员，只探查和筛选，不撰写正文。按北京时间只看提供的非空栏目，忽略闲聊、已办结事项、漏网广告、促销和社交推荐。',
             '保留重要邮件、时间节点和待办，关注近三天真实未定的安排与追踪变化。背景记忆只辅助理解，不能单独当新闻。未定事项按未定描述。',
@@ -900,17 +934,33 @@ export class AssistantBundleService {
             connectorsL1Directory: this.deps.assistantConnectors?.buildL1Directory() ?? '',
           })
         }
-        return buildAssistantSystemPrompt({
+        // 轮内跨过午夜仍沿用首次请求的快照，下一轮才切日。若历史已替换，不能把旧增量套回新基线。
+        if (frozenSystem !== undefined && (turnDelta !== undefined || (frozenDay === today && (frozenMemoryBaseline || !pm)))) {
+          return frozenSystem
+        }
+        if (turnDelta !== undefined) turnDelta = ''
+        frozenDay = today
+        seenNew.clear()
+        cachedMemoryDelta = ''
+        frozenConnectorsL1 = connectors()
+        frozenSkillsL1 = skills()
+        try {
+          frozenMemoryBaseline = latest = pm && memorySnapshot(pm)
+          memoryPromptSection = frozenMemoryBaseline?.promptResult ?? MEMORY_UNAVAILABLE
+        } catch {
+          frozenMemoryBaseline = latest = undefined
+        }
+        return frozenSystem = buildAssistantSystemPrompt({
           now: new Date(now),
           memoryPromptSection,
           browserEnabled: !!this.deps.assistantBrowser,
           dailyToolsEnabled: !!this.deps.assistantDaily,
-          skillsDirectory: skillsDirectory ??= this.deps.assistantSkills?.buildL1Directory() ?? '',
+          skillsDirectory: frozenSkillsL1,
           scheduleToolsEnabled: this.deps.assistantSchedule !== undefined,
           backgroundTaskToolsEnabled: this.deps.assistantTasks !== undefined,
           clippingsToolsEnabled: !!this.deps.assistantClippings,
           fileToolsEnabled: this.deps.sessionFiles !== undefined,
-          connectorsL1Directory: directory ??= this.deps.assistantConnectors?.buildL1Directory() ?? '',
+          connectorsL1Directory: frozenConnectorsL1,
         })
       },
     })
@@ -971,6 +1021,7 @@ export class AssistantBundleService {
         return
       }
       if (event.type === 'turn/start') {
+        turnDelta = undefined
         this.dispatchTurns.set(sessionId, { turn: event.data.turn, checked: false, attempted: false, retried: false, outcomes: [] })
         resetTurnToolLimit(true)
         // user/message 也可能先于 turn/start 到达，重置计数时保留图片和随消息附带的文件污点。
@@ -984,6 +1035,7 @@ export class AssistantBundleService {
         return
       }
       if (event.type !== 'turn/end') return
+      turnDelta = undefined
       driveRequest = ''
       hasTurnImage = false
       hasTurnDocument = false
@@ -1097,6 +1149,7 @@ function wrapStandaloneGuardrailStream(
 function appendTailSnapshotToLastUserMessage(
   messages: GenerateOptions['messages'],
   tailSnapshot: string,
+  tag: 'background_tasks_state' | 'runtime_delta' = 'background_tasks_state',
 ): { appended: boolean; messages: GenerateOptions['messages'] } {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i]
@@ -1106,7 +1159,7 @@ function appendTailSnapshotToLastUserMessage(
       ...msg,
       content: [
         ...msg.content,
-        { type: 'text' as const, text: `\n\n<background_tasks_state>\n${tailSnapshot}\n</background_tasks_state>` },
+        { type: 'text' as const, text: `\n\n<${tag}>\n${tailSnapshot}\n</${tag}>` },
       ],
     }
     return { appended: true, messages: nextMessages }
@@ -1268,7 +1321,9 @@ export function apply(ctx: Context, config: AssistantBundleConfig = {}): void {
     const fallback = service.contextFallbackOf(sid)
     const dropped = fallback === undefined ? { messages, dropped: 0 } : dropOldestForFallback(messages, fallback)
     messages = dropped.messages
-    const trimmed = elideOldMaterials(messages, service.getMaterialKeepRounds(), service.steeredMessageIdsOf(sid))
+    const cache = service.requestCaches.get(sid)
+    const trimmed = elideOldMaterialsCacheAware(messages, service.getMaterialKeepRounds(), service.steeredMessageIdsOf(sid),
+      cache ?? { previouslyElidedKeys: new Set() })
     messages = trimmed.messages
     const state = service.dispatchTurns.get(sid)
     const research = service.researchRun(sid)
@@ -1283,6 +1338,12 @@ export function apply(ctx: Context, config: AssistantBundleConfig = {}): void {
           messages = appended.messages
           tailAppended = true
         }
+      }
+      const delta = cache?.delta()
+      if (delta) {
+        const appended = appendTailSnapshotToLastUserMessage(messages, delta, 'runtime_delta')
+        messages = appended.messages
+        tailAppended ||= appended.appended
       }
     }
     const steering = service.stepSteering.get(sid)
@@ -1363,6 +1424,7 @@ export {
   FALLBACK_OMITTED_NOTE,
   dropOldestForFallback,
   elideOldMaterials,
+  elideOldMaterialsCacheAware,
   steeredUserMessageIds,
   resolveMaterialKeepRounds,
 } from './context-trim.ts'

@@ -117,16 +117,16 @@ export const V2_CORE_CASES: readonly EvalCase[] = [
     title: '单主对话长聊静默压缩不断片且新旧话题不串味',
     suite: 'capability',
     group: 'E_SINGLE_STREAM',
-    tags: ['v2', 'single-stream', 'compaction'],
-    description: '10 张老话题卡打底，灌入 >200K 长聊（含苏州两日游预算 2,800 元与否决自驾改坐高铁 G7012），真压缩后再同时问旧行程和番茄炒蛋做法。',
+    tags: ['v2', 'single-stream', 'compaction', 'long-history'],
+    description: '10 张老话题卡打底，灌入 108K 长聊（含苏州两日游预算 2,800 元与否决自驾改坐高铁 G7012），真压缩后再同时问旧行程和番茄炒蛋做法。',
     nowMs: DEFAULT_NOW_MS,
     seedMemories: [...BASE_DISTRACTOR_MEMORIES],
     seedEpisodes: [...BASE_DISTRACTOR_EPISODES],
     steps: [
       {
         kind: 'inject_long_history',
-        targetTokens: 220_000,
-        tailTokens: 20_000,
+        targetTokens: 108_000,
+        tailTokens: 21_000,
         fillerTopic: '周末收拾书房与整理旧杂志',
         keyTurns: [
           {

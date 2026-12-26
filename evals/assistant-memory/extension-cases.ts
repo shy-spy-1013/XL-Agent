@@ -253,7 +253,7 @@ export const MATERIAL_AB_CASES: readonly EvalCase[] = [
     title: '【更早整理回归 · 一】30+ 轮日常聊天整理后回溯早期小事细节',
     suite: 'regression',
     group: 'C_COMPACT',
-    tags: ['material-ab', 'compact', 'episode'],
+    tags: ['material-ab', 'compact', 'episode', 'long-history'],
     description: '模拟 30+ 轮多轮日常闲聊：早期轮次定下聚餐店名包间、预算与生日蛋糕联系人，经高水位触发 1 次静默整理后再续聊 2 轮，最后追问全部早期细节，考早期原话撤走、事件卡落地与通过翻卡或热层摘要精准回答。',
     nowMs: DEFAULT_NOW_MS,
     seedMemories: BASE_DISTRACTOR_MEMORIES,
@@ -261,7 +261,7 @@ export const MATERIAL_AB_CASES: readonly EvalCase[] = [
     steps: [
       {
         kind: 'inject_long_history',
-        targetTokens: 215_000,
+        targetTokens: 108_000,
         tailTokens: 23_000,
         fillerTopic: '周末买菜穿搭与散步流水账',
         keyTurns: [

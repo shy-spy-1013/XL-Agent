@@ -1,6 +1,8 @@
 import type {
   CaseJudgeVerdict,
   EvalCaseResult,
+  EvalPurposeKey,
+  EvalPurposeUsage,
   EvalRunArtifact,
   JudgeVerdictFile,
 } from './types.ts'
@@ -11,6 +13,43 @@ import type {
  * 1. `buildJudgePacket(artifact)`：精简为给「零记忆 Gemini 独立裁判」批卷的结构化答卷包（剔除陪跑噪音，保留考题标准、最终回复、新增记忆与生效记忆）；
  * 2. `renderHtmlReport(artifact, options)`：生成中文静态 HTML 成绩单（能力卷 vs 回归卷拆榜、花费与缓存命中率、代码硬判、Gemini 裁判理由、可选基线并排对比）。
  */
+
+const purposeLabels: Record<EvalPurposeKey, string> = {
+  main_chat: '主对话', compaction: '历史压缩', memory_extract: '记忆提炼',
+  user_reaction: '用户表情', mail_classifier: '邮件分类', worker: '后台任务', other: '其他',
+}
+
+/** CLI 与 HTML 共用同一口径。旧成绩单没有按用途记账，统一归到其他。 */
+export function purposeUsageTable(results: readonly EvalCaseResult[]): string[][] {
+  const totals = new Map<EvalPurposeKey, EvalPurposeUsage>()
+  let cost = 0
+  for (const { usage } of results) {
+    cost += usage.estimatedCny
+    const buckets: Partial<Record<EvalPurposeKey, EvalPurposeUsage>> = usage.byPurpose ?? { other: usage }
+    for (const key of Object.keys(purposeLabels) as EvalPurposeKey[]) {
+      const row = buckets[key]
+      if (!row) continue
+      const total = totals.get(key) ?? {
+        callCount: 0, inputTokens: 0, uncachedInputTokens: 0, cacheReadTokens: 0, outputTokens: 0, estimatedCny: 0,
+      }
+      total.callCount += row.callCount
+      total.inputTokens += row.inputTokens
+      total.uncachedInputTokens += row.uncachedInputTokens ?? Math.max(0, row.inputTokens - row.cacheReadTokens)
+      total.cacheReadTokens += row.cacheReadTokens
+      total.outputTokens += row.outputTokens
+      total.estimatedCny += row.estimatedCny
+      totals.set(key, total)
+    }
+  }
+  const percent = (n: number, d: number) => (d > 0 ? 100 * n / d : 0).toFixed(1) + '%'
+  const rows = [['用途', '调用次数', '总输入', '未缓存', '缓存命中率', '输出', '估算费用', '费用占比']]
+  for (const [key, row] of totals) {
+    rows.push([purposeLabels[key], String(row.callCount), String(row.inputTokens), String(row.uncachedInputTokens),
+      percent(row.cacheReadTokens, row.inputTokens), String(row.outputTokens),
+      '¥' + row.estimatedCny.toFixed(6), percent(row.estimatedCny, cost)])
+  }
+  return rows
+}
 
 export interface JudgeWatchedMemoryDiff {
   readonly key: string
@@ -742,6 +781,7 @@ export function renderHtmlReport(
       批次：${escapeHtml(artifact.runId)} · 考生模型：${escapeHtml(artifact.providerId)}/${escapeHtml(artifact.modelId)}
       · 裁判：${escapeHtml(validatedVerdictFile?.judgeModel ?? '待独立 Gemini 裁判批卷')}
       · 时间：${escapeHtml(artifact.createdAt)}
+      ${artifact.experimentConfig?.tier ? '· 档位：' + escapeHtml(artifact.experimentConfig.tier) : ''}
     </div>
     <div class="kpis">
       <div class="kpi">
@@ -764,6 +804,15 @@ export function renderHtmlReport(
         <div class="kpi-val">¥${allStats.costCny.toFixed(4)}</div>
         <div class="kpi-sub">平均缓存命中率 ${allStats.avgCacheHit.toFixed(1)}%</div>
       </div>
+    </div>
+    <h2>全卷按用途汇总</h2>
+    <div style="overflow-x:auto;margin-bottom:20px">
+      <table style="min-width:720px">
+        ${purposeUsageTable(artifact.results).map((row, index) => {
+          const tag = index === 0 ? 'th' : 'td'
+          return '<tr>' + row.map(cell => `<${tag}>${escapeHtml(cell)}</${tag}>`).join('') + '</tr>'
+        }).join('')}
+      </table>
     </div>
     <table>
       <thead>

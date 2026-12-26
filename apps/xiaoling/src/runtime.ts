@@ -1201,17 +1201,21 @@ export class XiaolingRuntime {
       signal.throwIfAborted()
       // 目录是模式 → 档位，dsh 校验的是适配器返回的真实档位 ID。
       const mapping = Object.entries(reasoning)
-      if (mapping.length) {
+      try {
         const info = await llm.resolveModelInfo(provider, model, signal)
         const supported = new Set(info.reasoning?.efforts.map(effort => effort.id))
         // 内置模型的关闭档单列在线协议能力表，不在界面三档里。
         const builtin = BUILTIN_PROVIDERS[provider]?.models.find(entry => entry.id === model)
         if (builtin?.reasoningEfforts?.includes('off')) mapping.push(['off', 'off'])
         for (const level of ['off', 'none', 'minimal', 'fast', 'low']) {
+          if (supported.has(level)) return { provider, model, reasoningEffort: ReasoningEffortId(level) }
           const match = mapping.find(([key, value]) => value && supported.has(value)
             && (key.toLowerCase() === level || value.toLowerCase() === level))
           if (match) return { provider, model, reasoningEffort: ReasoningEffortId(match[1]) }
         }
+      } catch {
+        // 自定义供应商可能没有可用的能力目录，沿用模型默认档。取消仍应中断。
+        signal.throwIfAborted()
       }
       return { provider, model }
     }

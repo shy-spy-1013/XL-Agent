@@ -230,6 +230,15 @@ export class EvalStubLlmAdapter extends LlmAdapter {
               status: 'done',
             })
           }
+        } else if (joined.includes('元旦旅行总预算上限是 8000 元')) {
+          create.push({
+            eventDate: '2026-12-23',
+            sourceRanges: allRanges,
+            constraints: allConstraints,
+            headline: '元旦旅行预算与出行方式',
+            detail: '① 经过与结论：元旦旅行以自由行为主；② 否决选项：绝不跟团；③ 精确信息：总预算上限 8000 元；④ 状态：待继续。',
+            status: 'active',
+          })
         } else if (joined.includes('NN0037-4') || joined.includes('周工长')) {
           if (!existingCards.includes('NN0037-4')) {
             update.push({

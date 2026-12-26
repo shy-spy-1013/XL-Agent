@@ -239,31 +239,31 @@ function estimateTurnTokens(turn: SyntheticTurnSpec): number {
 
 /**
  * 确定性构造长对话填充轮次（按晓灵生产的中日韩校正口径估算）。
- * 顺序：前置铺垫 → 关键目标轮 → 中段填充 → 尾部无关保留对话（确保超过 20K retainTokens）。
+ * 构造历史时直接保留尾段边界，避免倒推长度时把关键轮切入尾段。
  */
-export function buildLongHistoryTurns(input: {
+export function buildLongHistoryBatch(input: {
   targetTokens: number
   tailTokens: number
   keyTurns: readonly SyntheticTurnSpec[]
   tailTurns?: readonly SyntheticTurnSpec[]
   fillerTopic: string
-}): readonly SyntheticTurnSpec[] {
+}) {
   const tailTargetTokens = Math.max(1_000, Math.trunc(input.tailTokens))
   const totalTargetTokens = Math.max(tailTargetTokens + 3_000, Math.trunc(input.targetTokens))
 
-  const fillerSentence = (round: number, part: number): string => (
-    `关于「${input.fillerTopic}」第 ${round}-${part} 项纯日常漫谈记录：`
+  const fillerSentence = (round: number, part: number, topic: string): string => (
+    `关于「${topic}」第 ${round}-${part} 项纯日常漫谈记录：`
     + '周末整理阳台杂物、检查门窗密封胶条、核对水电煤读数、擦拭书柜玻璃并归拢闲置数据线，这些都是不需要记进长期记忆的普通生活流水账。'
   )
 
-  const makeTurn = (round: number, charBudget: number, topicPrefix: string): SyntheticTurnSpec => {
+  const makeTurn = (round: number, charBudget: number, topicPrefix: string, topic = input.fillerTopic): SyntheticTurnSpec => {
     const half = Math.max(400, Math.floor(charBudget / 2))
     const buildBlock = (prefix: string): string => {
       const parts: string[] = [prefix]
       let len = prefix.length
       let part = 1
       while (len < half) {
-        const seg = fillerSentence(round, part)
+        const seg = fillerSentence(round, part, topic)
         parts.push(seg)
         len += seg.length
         part += 1
@@ -272,17 +272,24 @@ export function buildLongHistoryTurns(input: {
     }
     return {
       user: buildBlock(`${topicPrefix} · 第${round}轮闲聊补充：`),
-      assistant: buildBlock(`收到第${round}轮闲聊，这里顺着「${input.fillerTopic}」做些常规建议与生活细节展开：`),
+      assistant: buildBlock(`收到第${round}轮闲聊，这里顺着「${topic}」做些常规建议与生活细节展开：`),
     }
   }
 
   const turns: SyntheticTurnSpec[] = []
   let tokenSum = 0
 
-  // 1. 先放 1 轮开场铺垫
-  const opener = makeTurn(1, 3_000, '日常开场')
-  turns.push(opener)
-  tokenSum += estimateTurnTokens(opener)
+  // 大题共享前约 55K，短题只铺垫一轮，给关键轮之后的中段留出空间。
+  const mainStopTokens = totalTargetTokens - tailTargetTokens
+  const prefixTarget = mainStopTokens >= 80_000 ? 55_000 : 2_000
+  const chunkChars = totalTargetTokens > 200_000 ? 8_000 : 4_000
+  let round = 1
+  while (tokenSum < prefixTarget) {
+    const turn = makeTurn(round, round === 1 ? 3_000 : 4_000, '日常闲聊', '日常家务与收纳')
+    turns.push(turn)
+    tokenSum += estimateTurnTokens(turn)
+    round += 1
+  }
 
   // 2. 插入核心关键讨论轮（需要被压缩进事件卡的真实信息）
   for (const kt of input.keyTurns) {
@@ -291,17 +298,16 @@ export function buildLongHistoryTurns(input: {
   }
 
   // 3. 中段填充至总目标减去尾部保留长度
-  const mainStopTokens = Math.max(tokenSum, totalTargetTokens - tailTargetTokens)
-  let round = 2
-  const chunkChars = 8_000
   while (tokenSum < mainStopTokens) {
-    const turn = makeTurn(round, chunkChars, '中段日常杂谈')
+    const remainingChars = Math.ceil((mainStopTokens - tokenSum) / 0.8)
+    const turn = makeTurn(round, Math.min(chunkChars, remainingChars), '中段日常杂谈')
     turns.push(turn)
     tokenSum += estimateTurnTokens(turn)
     round += 1
   }
 
   // 4. 尾部无关保留区（≥ tailTokens，确保把前面 keyTurns 彻底挤进待压缩区间）
+  const splitIdx = turns.length
   let tailTokenSum = 0
   if (input.tailTurns !== undefined) {
     for (const tt of input.tailTurns) {
@@ -310,13 +316,18 @@ export function buildLongHistoryTurns(input: {
     }
   }
   while (tailTokenSum < tailTargetTokens) {
-    const tailTurn = makeTurn(round, 6_000, '近期无关小事')
+    const remainingChars = Math.ceil((tailTargetTokens - tailTokenSum) / 0.8)
+    const tailTurn = makeTurn(round, Math.min(chunkChars, 6_000, remainingChars), '近期无关小事')
     turns.push(tailTurn)
     tailTokenSum += estimateTurnTokens(tailTurn)
     round += 1
   }
 
-  return turns
+  return { turns, splitIdx }
+}
+
+export function buildLongHistoryTurns(input: Parameters<typeof buildLongHistoryBatch>[0]): readonly SyntheticTurnSpec[] {
+  return buildLongHistoryBatch(input).turns
 }
 
 /** T27 专属：20 条真实感上海 B 端产品经理常驻画像（总字数约 850 字，确保全量直装进核心记忆区）。 */

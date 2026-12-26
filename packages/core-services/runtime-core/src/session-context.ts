@@ -176,9 +176,6 @@ interface TokenMeterNode {
 
 const ASSISTANT_MAX_REGION_RATIO = 0.45
 const ASSISTANT_MAX_COMPACTION_PASSES = 6
-// 每次静默整理最多 6 次模型调用：首轮 + 4 批定向补齐 + 全程共享 1 次空正文重试。
-const EPISODE_REPAIR_BATCH_SIZE = 4
-const MAX_EPISODE_REPAIR_BATCHES = 4
 
 interface TokenMeterSeam {
   measure(session: Session): {
@@ -319,9 +316,17 @@ export class OpenCodeCompactionEngine extends BasicCompactionEngine {
         used += pricedNodes[cut]!.tokens
         cut += 1
       }
-      // 至少带上两个节点（只剩开头那张旧事件目录时，总结不会变小、会反复失败）；
-      // 边界必须落在工具调用与结果都已配对的位置。
-      cut = Math.min(keepFromIdx, Math.max(cut, firstIdx + 2))
+      // 旧目录不会进入 assistantEpisodeTurns，不能占用最小问答对中的一个位置。
+      // 避免下一段只剩一条短回复，生成的目录比被替换内容更长，导致超限恢复失败。
+      const firstEvent = session.eventAt(surfaceNodes[firstIdx]!)
+      const firstMessage = firstEvent && session.deriveEventMessage(firstEvent)
+      const hasCheckpoint = firstMessage?.role === 'user' && firstMessage.source?.kind === 'compact-checkpoint'
+      // 只借用不会送入模型的旧目录额度，不能为配对强塞超长回复。
+      const withReply = hasCheckpoint && firstIdx + 2 < keepFromIdx
+        && session.eventAt(surfaceNodes[firstIdx + 1]!)?.type === 'user/message'
+        && session.eventAt(surfaceNodes[firstIdx + 2]!)?.type === 'assistant/message'
+        && pricedNodes[firstIdx + 2]!.tokens <= pricedNodes[firstIdx]!.tokens
+      cut = Math.min(keepFromIdx, Math.max(cut, firstIdx + (withReply ? 3 : 2)))
       while (cut < keepFromIdx && !toolPairingBalancedBefore(session, surfaceNodes[cut]!)) cut += 1
       keepFromIdx = cut
     }
@@ -555,7 +560,6 @@ export class OpenCodeCompactionEngine extends BasicCompactionEngine {
     }
     try {
       preparedSummary = await this.runAssistantEpisodeSummarization({
-        silent: true,
         assistant,
         target,
         summarizationInput,
@@ -671,7 +675,6 @@ export class OpenCodeCompactionEngine extends BasicCompactionEngine {
   }
 
   private async runAssistantEpisodeSummarization(input: {
-    silent?: boolean
     assistant: AssistantBundleService
     target: { provider: string; model: string }
     summarizationInput: { readonly tools?: readonly ToolSchema[]; readonly messages: readonly Message[] }
@@ -718,9 +721,8 @@ export class OpenCodeCompactionEngine extends BasicCompactionEngine {
       userText(prompt + '\n' + episodeSourcePrompt(turns)),
     ]
     let usage: TokenUsage | undefined
-    let canRetryEmpty = input.silent === true
     const rawOutput: ContentBlock[] = []
-    const call = async (request: readonly Message[]) => {
+    const call = async (request: readonly Message[], canRetryEmpty = false) => {
       input.signal?.throwIfAborted()
       const result = await this.summarizeOnce(input.target, request, undefined, input.agent, input.signal, canRetryEmpty)
       const next = result.usage
@@ -733,37 +735,33 @@ export class OpenCodeCompactionEngine extends BasicCompactionEngine {
       } : next
       return result
     }
-    const summarize = async (request: readonly Message[]) => {
-      let result = await call(request)
-      if (!result.text) {
-        // 仅静默整理正常 stop 的空正文可重试。后续空正文直接报 EMPTY_SUMMARY。
-        canRetryEmpty = false
-        result = await call(request)
-      }
-      rawOutput.push(...result.blocks)
-      return result.text
-    }
-    const initial = validateEpisodeCoverage(await summarize(base), existing, turns)
-    // 首轮解析失败时所有轮次都待补。长对话按批次预算扩大每批段数，短对话仍按 4 段切分。
-    const batchSize = input.silent
-      ? Math.max(EPISODE_REPAIR_BATCH_SIZE, Math.ceil(initial.missing.length / MAX_EPISODE_REPAIR_BATCHES))
-      : turns.length
+    // 只有首轮请求正常 stop 却无正文才额外重试一次。修复不再重试。
+    let first = await call(base, true)
+    if (!first.text) first = await call(base)
+    rawOutput.push(...first.blocks)
+    const initial = validateEpisodeCoverage(first.text, existing, turns)
     let validation = initial
-    for (let i = 0; i < initial.missing.length; i += batchSize) {
-      const batch = initial.missing.slice(i, i + batchSize)
-      const repair = [
-        system,
-        ...turnMessages(batch),
-        userText([prompt, ...(validation.error ? [ASSISTANT_COMPACTION_NUDGE, validation.error] : []),
-          episodeSourcePrompt(batch),
-          '只输出遗漏段对应的增量，不要重复已覆盖的卡片。'].join('\n')),
-      ]
-      // 只带本批原文，逐批严格验收，任一批失败立即放弃整次整理。
-      validation = validateEpisodeCoverage(await summarize(repair), existing, batch, validation.value)
-      if (validation.error) break
+    if (initial.error || initial.missing.length) {
+      // 解析失败、空提炼或越界等没有可局部修正来源的错误，必须重新提交完整答案。
+      const full = !initial.missing.length || (!initial.value.create.length && !initial.value.update.length)
+      const required = full ? turns : initial.missing
+      const instruction = [
+        ASSISTANT_COMPACTION_NUDGE, initial.error,
+        '本次段号：' + JSON.stringify(required.map(t => t.range)),
+        full ? '上次输出作废，按全部段号重新输出完整 JSON。'
+          : '仅补齐本次段号的增量 JSON，不要重复已覆盖的卡片或来源。',
+        '含实质信息的段必须覆盖，纯闲聊可省略。',
+      ].join('\n')
+      const repair = await call([
+        ...base,
+        createAssistantMessage({ content: [{ type: 'text', text: first.text }], source: input.target }),
+        userText(instruction),
+      ])
+      rawOutput.push(...repair.blocks)
+      validation = validateEpisodeCoverage(repair.text, existing, required, full ? undefined : initial.value)
     }
-    if (validation.error) {
-      throw new LlmError(`assistant compaction output invalid: ${validation.error}`, 'INVALID_SUMMARY')
+    if (validation.error || validation.missing.length) {
+      throw new LlmError('assistant compaction output invalid: ' + (validation.error ?? '有未覆盖的讨论段'), 'INVALID_SUMMARY')
     }
     const preview = previewMergedEpisodes(
       sessionId,

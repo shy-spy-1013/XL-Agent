@@ -6,7 +6,7 @@ import { ALL_EVAL_CASES, MATERIAL_AB_CASES } from './extension-cases.ts'
 import { HARD_CHALLENGE_CASES } from './hard-cases.ts'
 import { V2_CORE_CASES } from './v2-core-cases.ts'
 import { V3_NEW_CASES } from './v3-new-cases.ts'
-import { buildJudgePacket, renderHtmlReport, validateJudgeVerdictFile } from './report.ts'
+import { buildJudgePacket, purposeUsageTable, renderHtmlReport, validateJudgeVerdictFile } from './report.ts'
 import { mergeEvalEnvWithLocalFile, resolveRealModelConfigFromEnv, runEvalCase } from './sandbox-runner.ts'
 import { createEvalStubExtractRunner, EvalStubLlmAdapter } from './stub-adapter.ts'
 import type { EvalCase, EvalCaseResult, EvalRunArtifact, JudgeVerdictFile } from './types.ts'
@@ -18,6 +18,7 @@ interface CliArgs {
   dryRun: boolean
   stubMode: boolean
   excludeHeavy: boolean
+  tier?: 'fast' | 'standard' | 'full'
   suite?: 'regression' | 'capability' | 'material-ab' | 'v2' | 'new' | 'hard' | 'all'
   caseIds?: string[]
   runs: number
@@ -50,7 +51,11 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
     if (token === '--dry-run') args.dryRun = true
     else if (token === '--stub') args.stubMode = true
     else if (token === '--exclude-heavy') args.excludeHeavy = true
-    else if (token === '--suite' && argv[i + 1]) {
+    else if (token === '--tier') {
+      const tier = argv[++i]
+      if (tier !== 'fast' && tier !== 'standard' && tier !== 'full') throw new Error('--tier 仅支持 fast、standard 或 full')
+      args.tier = tier
+    } else if (token === '--suite' && argv[i + 1]) {
       const val = argv[++i]
       if (val === 'regression' || val === 'capability' || val === 'material-ab' || val === 'v2' || val === 'new' || val === 'hard' || val === 'all') args.suite = val
     } else if (token === '--runs' && argv[i + 1]) {
@@ -117,9 +122,10 @@ function selectCases(args: CliArgs): readonly EvalCase[] {
   } else {
     list = [...EVAL_CASES]
   }
-  if (args.excludeHeavy) {
+  if (args.excludeHeavy || args.tier === 'standard' || args.tier === 'fast') {
     list = list.filter((c) => !c.tags.includes('heavy'))
   }
+  if (args.tier === 'fast') list = list.filter(c => !c.tags.includes('long-history'))
   if (args.caseIds !== undefined && args.caseIds.length > 0) {
     const wanted = new Set(args.caseIds)
     list = list.filter((c) => wanted.has(c.id))
@@ -536,6 +542,7 @@ async function main(): Promise<void> {
   }
 
   const selected = selectCases(args)
+  if (args.tier !== undefined) process.stdout.write(`评测档位：${args.tier}\n`)
   if (selected.length === 0) {
     throw new Error('没有匹配到任何考题，请检查 --case 或 --suite 参数。')
   }
@@ -672,9 +679,10 @@ async function main(): Promise<void> {
       }
     }
 
-    const experimentConfig = (isFullAllRun || isMaterialExtensionRun || isV2Run || retentionTurns !== undefined || args.compactionSoftTokens !== undefined || args.runs > 1)
+    const experimentConfig = (args.tier !== undefined || isFullAllRun || isMaterialExtensionRun || isV2Run || retentionTurns !== undefined || args.compactionSoftTokens !== undefined || args.runs > 1)
       ? {
           ...(args.suite === undefined ? {} : { suiteTag: args.suite }),
+          ...(args.tier === undefined ? {} : { tier: args.tier }),
           ...(retentionTurns === undefined ? {} : { materialRetentionTurns: retentionTurns }),
           ...(args.compactionSoftTokens === undefined ? {} : { compactionSoftTokens: args.compactionSoftTokens }),
           ...(args.runs > 1 ? { runIndex: runIdx, totalRuns: args.runs, batchId } : {}),
@@ -687,7 +695,7 @@ async function main(): Promise<void> {
       mode: args.stubMode ? 'stub' : 'real',
       providerId: args.stubMode ? 'stub' : realConfig!.providerId,
       modelId: args.stubMode ? 'stub-model' : realConfig!.modelId,
-      excludedHeavy: args.excludeHeavy,
+      excludedHeavy: args.excludeHeavy || args.tier === 'standard' || args.tier === 'fast',
       results,
       ...(experimentConfig === undefined ? {} : { experimentConfig }),
     }
@@ -717,6 +725,8 @@ async function main(): Promise<void> {
     process.stdout.write([
       '',
       `本轮运行完成：共 ${results.length} 题，代码硬判通过 ${codePassCount}/${results.length}，总估算花费 ¥${totalCost.toFixed(4)}。`,
+      '全卷按用途汇总',
+      ...purposeUsageTable(results).map(row => row.join(' | ')),
       `- 独立 评审人批卷包：${judgePacketPath}`,
       `- 可视化中文成绩单：${htmlPath}`,
       'See docs/EVAL.md for independent review and grading.',

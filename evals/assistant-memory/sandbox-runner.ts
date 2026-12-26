@@ -1,7 +1,7 @@
 import { ASSISTANT_SKILL_NOTICE_RECORD_TYPE, type SkillNoticePayload } from '../../packages/core-services/assistant-skills/src/contract.ts'
 import { fixtureOrigin, installAce3Transport } from './ace3-transport.ts'
 import { DatabaseSync } from 'node:sqlite'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -32,16 +32,18 @@ import { DocumentReaderService } from '../../packages/core-services/document-rea
 import { webFileAttachmentRegistry } from '../../packages/core-services/event-bus/src/attach-web.ts'
 import { SESSION_SETTING_KEYS } from '../../packages/core-services/event-bus/src/session-contract.ts'
 import { deleteSessionSettingRecord, getSessionInputRecord, listAssistantSchedules, setSessionSettingRecord, type EngineStore } from '../../packages/core-services/persistence/src/index.ts'
-import type { PersonalMemoryModelRunner, PersonalMemoryService } from '../../packages/core-services/personal-memory/src/index.ts'
+import { extractUserTurnsFromEvents, type PersonalMemoryModelRunner, type PersonalMemoryService } from '../../packages/core-services/personal-memory/src/index.ts'
 import type { TaskDomain } from '../../packages/core-services/task-domain/src/index.ts'
 import { runCodeChecks } from './code-graders.ts'
-import { buildLongHistoryTurns, estimateAssistantTextTokens } from './fixtures.ts'
+import { buildLongHistoryBatch } from './fixtures.ts'
 import type {
   ConversationTurnRecord,
   EpisodeSnapshotItem,
   EvalCase,
   EvalCaseOutcome,
   EvalCaseResult,
+  EvalPurposeKey,
+  EvalPurposeUsage,
   EvalUsageSummary,
   ExtractionStepRecord,
   MemorySnapshotItem,
@@ -84,7 +86,7 @@ export interface RunEvalCaseOptions {
   readonly pricingNowMs?: number
   /** 预留：材料保留轮数实验槽位（例如 1 vs 2 轮；前向兼容后续生产配置与环境变量）。 */
   readonly materialRetentionTurns?: number
-  /** 预留：更早触发整理实验水位线槽位（前向兼容）。 */
+  /** 全局实验软线优先于单题设置。 */
   readonly compactionSoftTokens?: number
 }
 
@@ -272,6 +274,15 @@ function systemTextOfGenerateOptions(options: GenerateOptions): string {
     }
   }
   return parts.join('\n')
+}
+
+export function evalPurposeOf(purpose: string | undefined, sid: string, system: string): EvalPurposeKey {
+  if (purpose === 'compaction') return 'compaction'
+  if (sid.toLowerCase().startsWith('bgt-')) return 'worker'
+  if (system.includes('只针对用户刚说的话')) return 'user_reaction'
+  if (system.includes('邮件提醒二分类器')) return 'mail_classifier'
+  if (system.includes('个人记忆提炼助手') || system.includes('个人记忆整理助手')) return 'memory_extract'
+  return 'main_chat'
 }
 
 export function extractTextFromBlocks(blocks: unknown): string {
@@ -634,6 +645,7 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
   try {
     // 捕获全部模型调用的 system prompt 与 token 用量（按真实 pi-ai 适配器口径：inputTokens 为未命中缓存输入，与 cacheReadTokens 互斥）
     const capturedSystemPrompts: string[] = []
+    const effectivePrompts: string[] = []
     // ep 编号仅在本会话唯一，归档会话的同号卡不能给当前主对话计分。
     const hotIdsBySession = new Map<string, Set<string>>()
     let lastStreamError: string | undefined
@@ -652,14 +664,31 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
     } | undefined
     let queuedFollowUpDelivered = false
 
-    const recordStreamUsage = (usage: {
+    const byPurpose: Partial<Record<EvalPurposeKey, EvalPurposeUsage>> = {}
+    const beginOrGetPurposeBucket = (key: EvalPurposeKey): EvalPurposeUsage => byPurpose[key] ??= {
+      callCount: 0, inputTokens: 0, uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, estimatedCny: 0,
+    }
+    const beginCall = (key: EvalPurposeKey): EvalPurposeUsage => {
+      const bucket = beginOrGetPurposeBucket(key)
+      llmCallCount += 1
+      bucket.callCount += 1
+      return bucket
+    }
+    const recordStreamUsage = (bucket: EvalPurposeUsage, usage: {
       inputTokens?: number | null
       outputTokens?: number | null
       cacheReadTokens?: number | null
     }): void => {
-      uncachedInputTokens += Math.max(0, Number(usage.inputTokens ?? 0))
-      outputTokens += Math.max(0, Number(usage.outputTokens ?? 0))
-      cacheReadTokens += Math.max(0, Number(usage.cacheReadTokens ?? 0))
+      const uncached = Math.max(0, Number(usage.inputTokens ?? 0))
+      const output = Math.max(0, Number(usage.outputTokens ?? 0))
+      const cached = Math.max(0, Number(usage.cacheReadTokens ?? 0))
+      uncachedInputTokens += uncached
+      outputTokens += output
+      cacheReadTokens += cached
+      bucket.inputTokens += uncached + cached
+      bucket.uncachedInputTokens += uncached
+      bucket.outputTokens += output
+      bucket.cacheReadTokens += cached
     }
 
     const extraAssistantConfig: Record<string, unknown> = {}
@@ -714,8 +743,11 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
       extraAssistantConfig.materialKeepRounds = keep
       extraAssistantConfig.materialRetentionTurns = keep
     }
-    if (options.compactionSoftTokens !== undefined) {
-      extraAssistantConfig.compactionSoftTokens = options.compactionSoftTokens
+    const softCapTokens = options.compactionSoftTokens ?? evalCase.compactionSoftTokens
+    if (softCapTokens !== undefined) {
+      extraAssistantConfig.compactionSoftTokens = softCapTokens
+      // configure 直接合并依赖，getCompactionWatermarks 只读取嵌套选项。
+      extraAssistantConfig.compactionOptions = { softCapTokens }
     }
     if (fakeWebSearchFetch !== undefined && fakeWebSearchLookup !== undefined) {
       extraAssistantConfig.fetch = fakeWebSearchFetch
@@ -1064,6 +1096,7 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
         }
 
     const app = await composeXiaoling({
+      reactionClassifier: evalCase.enableUserReaction === true ? undefined : async () => null,
       home: tempRoot,
       port: 0,
       artifactsDir: join(tempRoot, 'artifacts'),
@@ -1162,8 +1195,7 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
       memoryOnUsage: (usage, meta) => {
         if (options.mode === 'stub') {
           if (typeof usage === 'object' && usage !== null) {
-            llmCallCount += 1
-            recordStreamUsage(usage as {
+            recordStreamUsage(beginOrGetPurposeBucket('memory_extract'), usage as {
               inputTokens?: number | null
               outputTokens?: number | null
               cacheReadTokens?: number | null
@@ -1253,8 +1285,11 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
     }
 
     ctx.on('llm/stream', (streamOpts: GenerateOptions, next: () => AsyncIterable<StreamChunk>) => {
+      const sid = String(streamOpts.sessionId ?? '')
+      const sys = systemTextOfGenerateOptions(streamOpts)
+      const purpose = evalPurposeOf(streamOpts.purpose, sid, sys)
+      const bucket = beginCall(purpose)
       if (streamOpts.purpose !== 'compaction') {
-        const sid = String(streamOpts.sessionId ?? '')
         const isWorker = sid.toLowerCase().startsWith('bgt-')
         const hotIds = hotIdsBySession.get(sid) ?? new Set<string>()
         for (const id of extractHotTierEpisodeIds(streamOpts.system)) hotIds.add(id)
@@ -1268,15 +1303,19 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
         }
         if (!isWorker) {
           if (ace3 && streamOpts.tools?.length) toolSteps.push(streamOpts.tools.map(t => t.name))
-          const sys = systemTextOfGenerateOptions(streamOpts)
           if (sys.length > 0) capturedSystemPrompts.push(sys)
+          if (purpose === 'main_chat' && sys.length > 0) {
+            const user = streamOpts.messages.findLast(msg => msg.role === 'user')
+            const delta = user?.content.slice(1).find(block => block.type === 'text'
+              && block.text.startsWith('\n\n<runtime_delta>\n') && block.text.endsWith('\n</runtime_delta>'))
+            effectivePrompts.push(delta?.type === 'text' ? sys + delta.text : sys)
+          }
         }
         const serializedMsgs = JSON.stringify(streamOpts.messages ?? [])
         if (serializedMsgs.includes('已移出；需要细节请')) {
           elidedRequestCount += 1
         }
       }
-      llmCallCount += 1
       turnPeakSampler?.()
       const hook = streamOpts.purpose === undefined && String(streamOpts.sessionId) === followUpHook?.sessionId
         ? followUpHook
@@ -1284,7 +1323,7 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
       return wrapUsageStream(
         next,
         (usage) => {
-          recordStreamUsage(usage)
+          recordStreamUsage(bucket, usage)
         },
         (msg) => {
           lastStreamError = msg
@@ -1335,6 +1374,8 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
             set.add(trackedPromise)
           }
           try {
+            // 字符串桩没有 usage 事件，也要记调用次数。真实提炼走 llm/stream。
+            if (options.mode === 'stub') beginCall('memory_extract')
             const res = await rawExtractModelRunner(input)
             return res
           } catch (err) {
@@ -1375,7 +1416,9 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
     const seededIdByKey: Record<string, string> = {}
     const seedMemory = (seed: SeedMemory): void => {
       clockMs = evalCase.nowMs + (seed.updatedAtOffsetMs ?? 0)
+      const id = 'pmem_' + createHash('sha256').update('eval-seed:' + seed.key).digest('hex').slice(0, 12)
       const saved = sharedPersonalMemory.save({
+        id,
         content: seed.content,
         summary: seed.summary,
         tags: [...seed.tags],
@@ -1668,42 +1711,14 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
       return total
     }
 
-    const maxUserSeqOfSession = (sid: string): number => {
+    // 与生产提炼器使用同一来源过滤规则，压缩目录也是 user/message，但不属于用户原话。
+    const extractTurnsOfSession = (sid: string) => {
       const agent = agentsSvc.get(SessionId(sid))
-      const rawEvents = agent !== undefined
-        ? agent.session.ownEvents()
-        : store.readEvents(sid, 0, Number.MAX_SAFE_INTEGER)
-      let maxSeq = -1
-      for (const ev of rawEvents) {
-        if (ev.type !== 'user/message') continue
-        const data = ev.data as { content?: unknown } | undefined
-        const text = extractTextFromBlocks(data?.content)
-        if (text.trim().length > 0) {
-          maxSeq = Math.max(maxSeq, Number(ev.seq))
-        }
-      }
-      return maxSeq
-    }
-
-    const extractTurnsOfSession = (sid: string): Array<{ seq: number; text: string }> => {
-      const agent = agentsSvc.get(SessionId(sid))
-      const rawEvents = agent !== undefined
-        ? agent.session.ownEvents()
-        : store.readEvents(sid, 0, Number.MAX_SAFE_INTEGER)
-      const turns: Array<{ seq: number; text: string }> = []
-      for (const ev of rawEvents) {
-        if (ev.type !== 'user/message') continue
-        const data = ev.data as { content?: unknown } | undefined
-        const text = extractTextFromBlocks(data?.content).trim()
-        if (text.length > 0) {
-          turns.push({ seq: Number(ev.seq), text })
-        }
-      }
-      return turns
+      return extractUserTurnsFromEvents(agent?.session.ownEvents() ?? store.readEvents(sid, 0, Number.MAX_SAFE_INTEGER))
     }
 
     const settleSessionExtraction = async (targetSid: string): Promise<ExtractionStepRecord> => {
-      const targetMaxUserSeq = maxUserSeqOfSession(targetSid)
+      const targetMaxUserSeq = extractTurnsOfSession(targetSid).at(-1)?.seq ?? -1
       const extractor = sharedPersonalMemory.extractor
       if (extractor === undefined) {
         const record: ExtractionStepRecord = {
@@ -1951,11 +1966,11 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
       }
     }
 
-    const appendSyntheticTurn = (agent: InternalAgentLike, userText: string, assistantText: string): void => {
+    const appendSyntheticTurn = (agent: InternalAgentLike, userText: string, assistantText: string): number => {
       syntheticTurnCounter += 1
       const turn = syntheticTurnCounter
       agent.session.append('turn/start', { turn })
-      agent.session.append(
+      const userEvent = agent.session.append(
         'user/message',
         createUserMessage({ content: [{ type: 'text', text: userText }], source: { kind: 'user' } }),
         { surfaceOp: 'append' },
@@ -1978,6 +1993,26 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
       )
       agent.session.append('step/end', { turn, step: 1 })
       agent.session.append('turn/end', { turn, reason: { kind: 'completed' } })
+      return userEvent.seq
+    }
+
+    // 同步注入期间关闭写入副作用。保留持久事件作前情，只越过合成用户消息。
+    const injectBatch = (agent: InternalAgentLike, write: (append: (user: string, assistant: string) => void) => void) => {
+      const enabled = sharedPersonalMemory.getSettings().autoExtractEnabled
+      const originalRecall = sharedPersonalMemory.recordKeywordRecallsOnly
+      const sid = agent.session.id
+      let lastSeq: number | undefined
+      try {
+        sharedPersonalMemory.setAutoExtractEnabled(false)
+        sharedPersonalMemory.recordKeywordRecallsOnly = () => ({ matchedItems: [], promotedItems: [] })
+        write((user, assistant) => { lastSeq = appendSyntheticTurn(agent, user, assistant) })
+        if (lastSeq !== undefined && lastSeq > sharedPersonalMemory.store.getWatermark(sid).lastSeq) {
+          sharedPersonalMemory.store.setWatermark(sid, { lastSeq })
+        }
+      } finally {
+        sharedPersonalMemory.recordKeywordRecallsOnly = originalRecall
+        sharedPersonalMemory.setAutoExtractEnabled(enabled)
+      }
     }
 
     if (evalCase.seedMainChat) {
@@ -1986,7 +2021,7 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
       const { user, assistant, time } = evalCase.seedMainChat
       const savedClock = clockMs
       clockMs = time
-      try { appendSyntheticTurn(agent, user, assistant) }
+      try { injectBatch(agent, append => append(user, assistant)) }
       finally { clockMs = savedClock }
     }
 
@@ -2119,9 +2154,9 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
       } else if (step.kind === 'inject_turns') {
         const agent = agentsSvc.get(SessionId(currentSessionId))
         if (agent === undefined) throw new Error(`inject_turns 找不到会话 ${currentSessionId}`)
-        for (const t of step.turns) {
-          appendSyntheticTurn(agent, t.user, t.assistant)
-        }
+        injectBatch(agent, append => {
+          for (const t of step.turns) append(t.user, t.assistant)
+        })
       } else if (step.kind === 'snapshot_memories') {
         const stageSnaps = snapshotMemories(sharedPersonalMemory.list({ includeArchived: true, limit: 500 }))
           .filter((m) => m.status === 'active' && !seededIdsSet.has(m.id))
@@ -2180,57 +2215,42 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
           const anchor = kt.user.slice(0, 16)
           if (anchor.length >= 6) injectedKeyPhrases.push(anchor)
         }
-        const turns = buildLongHistoryTurns({
-          targetTokens: step.targetTokens,
-          tailTokens: step.tailTokens,
-          keyTurns: step.keyTurns,
-          ...(step.tailTurns === undefined ? {} : { tailTurns: step.tailTurns }),
-          fillerTopic: step.fillerTopic,
-        })
-        // 先放前置 + 关键轮 + 中段（保留尾放最后；按校正口径切出尾部 ≥ tailTokens）
-        let tailAccTokens = 0
-        let splitIdx = turns.length - 1
-        const minSplitIdx = 1 + step.keyTurns.length
-        while (splitIdx > minSplitIdx) {
-          const t = turns[splitIdx]!
-          tailAccTokens += estimateAssistantTextTokens(t.user) + estimateAssistantTextTokens(t.assistant)
-          if (tailAccTokens >= step.tailTokens) break
-          splitIdx -= 1
-        }
-        splitIdx = Math.max(1, splitIdx)
-        for (let i = 0; i < splitIdx; i += 1) {
-          appendSyntheticTurn(agent, turns[i]!.user, turns[i]!.assistant)
-        }
-        const maybeMeasurable = assistant as unknown as {
-          measure?: (session: unknown, includeTools?: boolean) => { readonly totalTokens: number }
-        }
-        const measureTotal = (): number => {
-          if (typeof maybeMeasurable.measure === 'function') {
-            return maybeMeasurable.measure(agent.session, true).totalTokens
+        const { turns, splitIdx } = buildLongHistoryBatch(step)
+        injectBatch(agent, append => {
+          for (let i = 0; i < splitIdx; i += 1) {
+            append(turns[i]!.user, turns[i]!.assistant)
           }
-          const raw = tokenMeter.measure(agent.session)
-          return correctMeasurementForCjk(
-            agent.session as unknown as Parameters<typeof correctMeasurementForCjk>[0],
-            raw,
-          ).totalTokens
-        }
-        // 如仍未达到目标总 token，补足中段填充（确保总 token > targetTokens）
-        let padRound = 1
-        while (measureTotal() < step.targetTokens - step.tailTokens) {
-          const padText = `补充长对话背景段落 #${padRound}：` + '整理日常杂务、核对水电读数、收拾书桌收纳盒。'.repeat(120)
-          appendSyntheticTurn(agent, padText, `收到补充段 #${padRound}。` + '这些日常琐事已了解。'.repeat(120))
-          padRound += 1
-        }
-        for (let i = splitIdx; i < turns.length; i += 1) {
-          appendSyntheticTurn(agent, turns[i]!.user, turns[i]!.assistant)
-        }
-        // 再次核验总 token 达到目标
-        let tailPad = 1
-        while (measureTotal() < step.targetTokens) {
-          const tailText = `尾部近期无关闲聊 #${tailPad}：` + '顺便聊聊周末散步和换季收纳小事。'.repeat(120)
-          appendSyntheticTurn(agent, tailText, `好的，周末散步注意防晒补水（#${tailPad}）。`.repeat(60))
-          tailPad += 1
-        }
+          const maybeMeasurable = assistant as unknown as {
+            measure?: (session: unknown, includeTools?: boolean) => { readonly totalTokens: number }
+          }
+          const measureTotal = (): number => {
+            if (typeof maybeMeasurable.measure === 'function') {
+              return maybeMeasurable.measure(agent.session, true).totalTokens
+            }
+            const raw = tokenMeter.measure(agent.session)
+            return correctMeasurementForCjk(
+              agent.session as unknown as Parameters<typeof correctMeasurementForCjk>[0],
+              raw,
+            ).totalTokens
+          }
+          // 如仍未达到目标总 token，补足中段填充（确保总 token > targetTokens）
+          let padRound = 1
+          while (measureTotal() < step.targetTokens - step.tailTokens) {
+            const padText = `补充长对话背景段落 #${padRound}：` + '整理日常杂务、核对水电读数、收拾书桌收纳盒。'.repeat(120)
+            append(padText, `收到补充段 #${padRound}。` + '这些日常琐事已了解。'.repeat(120))
+            padRound += 1
+          }
+          for (let i = splitIdx; i < turns.length; i += 1) {
+            append(turns[i]!.user, turns[i]!.assistant)
+          }
+          // 再次核验总 token 达到目标
+          let tailPad = 1
+          while (measureTotal() < step.targetTokens) {
+            const tailText = `尾部近期无关闲聊 #${tailPad}：` + '顺便聊聊周末散步和换季收纳小事。'.repeat(120)
+            append(tailText, `好的，周末散步注意防晒补水（#${tailPad}）。`.repeat(60))
+            tailPad += 1
+          }
+        })
       } else if (step.kind === 'trigger_compaction') {
         const agent = agentsSvc.get(SessionId(currentSessionId))
         if (agent === undefined) throw new Error(`trigger_compaction 找不到会话 ${currentSessionId}`)
@@ -2426,9 +2446,9 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
         if (agent === undefined) throw new Error(`seed_episode_with_originals 找不到会话 ${currentSessionId}`)
         const beforeLen = agent.session.surface.nodes.length
         const rawStartSeq = agent.session.seq
-        for (const t of step.originalTurns) {
-          appendSyntheticTurn(agent, t.user, t.assistant)
-        }
+        injectBatch(agent, append => {
+          for (const t of step.originalTurns) append(t.user, t.assistant)
+        })
         const rawEndSeq = agent.session.seq - 1
         episodeStore.applyBatch(currentSessionId, {
           create: [{
@@ -2568,6 +2588,7 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
       oldTurnsShadowed,
       surfaceNodeCountAfterLastStep,
       systemPrompts: capturedSystemPrompts,
+      effectivePrompts,
       hotTierEpisodeIdsInContext: [...(hotIdsBySession.get(currentSessionId) ?? [])],
       ...(turnMetrics.length === 0 ? {} : { turnMetrics }),
       ...(overallPeakContextTokens > 0 ? { peakContextTokens: overallPeakContextTokens } : {}),
@@ -2657,20 +2678,18 @@ export async function runEvalCase(evalCase: EvalCase, options: RunEvalCaseOption
 
     const durationMs = Date.now() - startedAt
     const totalInputTokens = uncachedInputTokens + cacheReadTokens
+    const buckets = Object.values(byPurpose)
+    for (const bucket of buckets) {
+      bucket.estimatedCny = computeEstimatedCny({ providerId, modelId, ...bucket, nowMs: pricingNowMs })
+    }
     const usage: EvalUsageSummary = {
+      byPurpose,
       inputTokens: totalInputTokens,
       uncachedInputTokens,
       outputTokens,
       cacheReadTokens,
       cacheHitRate: totalInputTokens > 0 ? Math.round((cacheReadTokens / totalInputTokens) * 1000) / 1000 : 0,
-      estimatedCny: computeEstimatedCny({
-        providerId,
-        modelId,
-        uncachedInputTokens,
-        outputTokens,
-        cacheReadTokens,
-        nowMs: pricingNowMs,
-      }),
+      estimatedCny: buckets.reduce((sum, bucket) => sum + bucket.estimatedCny, 0),
       callCount: llmCallCount,
       durationMs,
     }

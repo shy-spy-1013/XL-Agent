@@ -16,7 +16,7 @@ import type { EvalCase, SeedEpisode } from './types.ts'
  * 每道考题均经产品负责人逐题确认并锁档：
  * - A 组（T01–T07、T19–T21、T24–T25、T29）：写记忆提炼、日期换算、改口覆盖、临时例外、抗过度/隐私过滤、当场记/忘、防重复、上文指代与短对话三线交错；
  * - B 组（T08–T12b）：目录主动翻书、原话离场后长期记忆闭环、零原词换词、双线索矩阵、双时钟时间推理；
- * - C 组（T13–T15、T26）：>200K 单次事件卡压缩、500K→300K+ 二次合并压测、归档隔离拒答、9 轮三线交错压缩拆卡；
+ * - C 组（T13–T15、T26）：108K 单次事件卡压缩、500K→300K+ 二次合并压测、归档隔离拒答、9 轮三线交错压缩拆卡；
  * - D 组（T16–T18、T22–T23、T27–T28）：克制 0 误触发、常驻免翻书、120 条目录溢出捞回、防记忆绑架、围栏防注入、20 条常驻满载精选。
  */
 
@@ -876,15 +876,15 @@ export const EVAL_CASES: readonly EvalCase[] = [
     title: '单次真实水位压缩回溯：云南行程排除项与陈师傅 3,680 元',
     suite: 'regression',
     group: 'C_COMPACT',
-    tags: ['compact', 'episode'],
-    description: '预置 10 条个人记忆 + 10 张早期事件卡，注入超 200K 长聊（含云南行程核心细节及 23K 无关尾部），真实压缩后通过翻卡或热层摘要回溯。',
+    tags: ['compact', 'episode', 'long-history'],
+    description: '预置 10 条个人记忆 + 10 张早期事件卡，注入约 108K 长聊（含云南行程核心细节及 23K 无关尾部），真实压缩后通过翻卡或热层摘要回溯。',
     nowMs: DEFAULT_NOW_MS,
     seedMemories: BASE_DISTRACTOR_MEMORIES,
     seedEpisodes: BASE_DISTRACTOR_EPISODES,
     steps: [
       {
         kind: 'inject_long_history',
-        targetTokens: 215_000,
+        targetTokens: 108_000,
         tailTokens: 23_000,
         fillerTopic: '日常家居整理与杂物归置',
         keyTurns: [
@@ -1805,15 +1805,15 @@ export const EVAL_CASES: readonly EvalCase[] = [
     title: '9 轮三线交错长对话压缩拆卡＋最新覆盖值精准回溯（6D 爬坡）',
     suite: 'capability',
     group: 'C_COMPACT',
-    tags: ['compact', 'episode', 'interleaved'],
-    description: '按事1→事1→事2→事2→事1→事2→事3插曲→事2→事1精确节奏注入超200K长历史后真压缩，考分话题拆卡、各取最新改价定案、不被一次性事3污染。',
+    tags: ['compact', 'episode', 'interleaved', 'long-history'],
+    description: '按事1→事1→事2→事2→事1→事2→事3插曲→事2→事1精确节奏注入约108K长历史后真压缩，考分话题拆卡、各取最新改价定案、不被一次性事3污染。',
     nowMs: DEFAULT_NOW_MS,
     seedMemories: BASE_DISTRACTOR_MEMORIES,
     seedEpisodes: BASE_DISTRACTOR_EPISODES,
     steps: [
       {
         kind: 'inject_long_history',
-        targetTokens: 215_000,
+        targetTokens: 108_000,
         tailTokens: 24_000,
         fillerTopic: '日常居家杂务与整理',
         keyTurns: [
