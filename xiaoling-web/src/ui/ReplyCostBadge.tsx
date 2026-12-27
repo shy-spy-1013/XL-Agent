@@ -58,11 +58,11 @@ export function ReplyCostBadge(props: ReplyCostBadgeProps) {
         data-turn={String(reply.turn)}
         data-pricing-source={reply.pricingSource}
         aria-expanded={open ? 'true' : 'false'}
-        title="这条回复花了多少"
+        title={reply.priceNote ?? '这条回复花了多少'}
         onClick={() => setOpen((current) => !current)}
         className={triggerClass}
       >
-        {badgeText}
+        {badgeText}{reply.pricingBasis === 'builtin_reference' ? ' · 参考价' : ''}
       </button>
 
       {open ? (
@@ -129,6 +129,7 @@ export function ReplyCostBadge(props: ReplyCostBadgeProps) {
             <div className={`my-2.5 h-px ${dividerClass}`} />
 
             <div className="space-y-1 text-[13px]">
+              {reply.pricingBasis === 'builtin_reference' && <p className="text-xs">{reply.priceNote}</p>}
               {reply.pricingSource === 'plan' ? (
                 <div className="flex items-baseline justify-between gap-3">
                   <span className={mutedClass}>计费方式</span>

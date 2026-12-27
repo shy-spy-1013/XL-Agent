@@ -129,6 +129,7 @@ export function Clippings({ initialQuery, ask }: { initialQuery?: string; ask: (
   const [items, setItems] = useState<ClippingRecord[]>()
   const [category, setCategory] = useState('')
   const [tag, setTag] = useState('')
+  const hasFilter = Boolean(query?.trim() || category || tag)
   const [tags, setTags] = useState<string[]>([])
   const [retry, setRetry] = useState(0)
   const [busy, setBusy] = useState(false)
@@ -167,7 +168,12 @@ export function Clippings({ initialQuery, ask }: { initialQuery?: string; ask: (
       </select>
     </div>
     {error ? <ErrorBox error={{ message: '操作未完成，请重新读取剪藏。', detail: error }} onRetry={() => setRetry(n => n + 1)} />
-      : !items ? <p role="status">读取中…</p> : !items.length ? <p className={card}>暂无匹配的剪藏，试试更换筛选条件。</p> : null}
+      : !items ? <p role="status">读取中…</p> : items.length ? null : hasFilter
+        ? <div className={card}>
+          <p>暂无匹配的剪藏，试试更换筛选条件。</p>
+          <button className={secondary + ' mt-2'} onClick={() => { setQuery(''); setCategory(''); setTag('') }}>重置筛选</button>
+        </div>
+        : <p className={card} data-testid="clipping-empty">还没有剪藏。在对话里发来文章链接或照片，再告诉晓灵「帮我保存到坚果云」。</p>}
     {items?.map(c => <article key={c.id} className={card} data-locate-id={c.id} data-testid="clipping-row">
       <p className="a-text-2 text-xs">{c.category} · {c.beijingDate}　{c.tags?.map(t => '#' + t).join(' ')}</p>
       <h2 className="font-semibold">{c.title}</h2>

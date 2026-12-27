@@ -4,7 +4,8 @@ import type {
   AssistantScheduleInboxResponse,
   AssistantScheduleListResponse,
   AssistantScheduleUpdatePatch,
-  AssistantScheduleView,
+  DispatchScheduleView as AssistantScheduleView,
+  AssistantFireStatus,
 } from '@personal/assistant-schedule/contract'
 import { create } from 'zustand'
 import { rpc } from '../protocol/rpc.ts'
@@ -59,7 +60,7 @@ interface AssistantScheduleState {
   update: (id: string, patch: AssistantScheduleUpdatePatch) => Promise<{ ok: true; view: AssistantScheduleView } | { ok: false; error: ScheduleUiError }>
   setEnabled: (id: string, enabled: boolean) => Promise<ScheduleUiError | null>
   remove: (id: string) => Promise<ScheduleUiError | null>
-  confirm: (id: string) => Promise<ScheduleUiError | null>
+  confirm: (view: AssistantScheduleView) => Promise<ScheduleUiError | null>
   runNow: (id: string) => Promise<ScheduleUiError | null>
   pollInbox: () => Promise<void>
   snooze: (fireId: string, minutes: number) => Promise<ScheduleUiError | null>
@@ -114,7 +115,7 @@ export const useAssistantScheduleStore = create<AssistantScheduleState>((set, ge
       const seq = ++loadSeq
       set({ loading: true, error: null })
       try {
-        const outcome = await rpc<AssistantScheduleListResponse>('bus/assistantScheduleList', {})
+        const outcome = await rpc<AssistantScheduleListResponse<AssistantFireStatus>>('bus/assistantScheduleList', {})
         if (seq !== loadSeq) return
         if (!outcome.ok) {
           set({ loading: false, error: errorOf(outcome, '定时任务暂时没读出来，你的聊天不受影响。') })
@@ -158,7 +159,15 @@ export const useAssistantScheduleStore = create<AssistantScheduleState>((set, ge
 
     setEnabled: (id, enabled) => mutate(id, 'bus/assistantScheduleSetEnabled', { id, enabled }, enabled ? '没能开启，请稍后再试。' : '没能暂停，请稍后再试。'),
     remove: (id) => mutate(id, 'bus/assistantScheduleDelete', { id }, '没删掉，请稍后再试。'),
-    confirm: (id) => mutate(id, 'bus/assistantScheduleConfirm', { id }, '没确认成功，请稍后再试。'),
+    confirm: async view => {
+      const expected = { expectedVersion: view.version, expectedDigest: view.confirmDigest }
+      const error = await mutate(view.id, 'bus/assistantScheduleConfirm', { id: view.id, expected }, '没确认成功，请稍后再试。')
+      if (error) {
+        await get().load()
+        if (error.message.includes('状态已变更') && !get().error) error.message = '任务已更改或删除，已刷新，请核对后再确认。'
+      }
+      return error
+    },
     runNow: (id) => mutate(id, 'bus/assistantScheduleRunNow', { id }, '没执行成功，请稍后再试。'),
 
     pollInbox: async () => {

@@ -72,6 +72,12 @@ export function deepseekOfficialPrice(providerId: string, modelId: string): Mode
     providerId,
     modelId,
     source: 'official',
+    pricingBasis: providerId.trim().toLowerCase() === 'deepseek' ? 'official_api' : 'builtin_reference',
+    referenceProvider: 'deepseek',
+    priceVerifiedAt: DEEPSEEK_OFFICIAL_CNY_VERIFIED_AT,
+    ...(providerId.trim().toLowerCase() === 'deepseek' ? {} : {
+      priceNote: `按 DeepSeek 参考价估算（${DEEPSEEK_OFFICIAL_CNY_VERIFIED_AT} 核验），非渠道实际结算价。${DEEPSEEK_PEAK_NOTE}`,
+    }),
     currency: 'CNY',
     inputPerMtokUsd: 0,
     outputPerMtokUsd: 0,

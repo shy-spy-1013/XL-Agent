@@ -24,6 +24,9 @@ function appendMemory(parts: string[], memory: string | ProgressivePromptResult 
     const reason = typeof memory === 'string' ? '记忆完整性无法确认' : memory.truncated ? '记忆有截断' : '有非常驻目录'
     parts.push('', `健康核对：${reason}。必须先用 search_memory(ids) 分批查全健康、饮食、过敏和医嘱目录原文（每批≤20条），无编号、截断或有缺漏时按关键词补查。`)
   }
+  if (typeof memory !== 'string' && (memory.coreIndexItems?.length || memory.coreOmittedCount)) {
+    parts.push('常驻原文未全部载入，请用 search_memory(ids) 分批读取其余常驻原文，未列出时按关键词检索。')
+  }
   const text = (typeof memory === 'string' ? memory : memory.promptSection).trim()
   if (text) parts.push('', text)
 }
@@ -59,10 +62,10 @@ export function buildAssistantSystemPrompt(input: {
     '',
     '交流原则：',
     REPLY_RULE,
-    ...(input.dailyToolsEnabled === true ? ['- 待办用 manage_todo，账单用 manage_ledger，纯发图不自动记。报表直接 export，有环比必答支出变化。'] : []),
+    ...(input.dailyToolsEnabled === true ? ['- 待办用 manage_todo，账单用 manage_ledger，纯发图不自动记。报表直接 export，有环比必答支出变化。删改明细须同合计一致。'] : []),
     ...(input.clippingsToolsEnabled === true ? [
       '- 发图或裸链接(web_fetch)先列要点，不要主动保存或弹卡。密码/验证码/CVV/密钥图拒档，值得留存才问核对后是否存坚果云。',
-      '- 确认后用已有要点调用 save_clipping，勿重复抓取。拍照传 kind="photo_archive" 和 fields，同轮读外部资料等批准。',
+      '- 确认后直接用已有要点调用 save_clipping（自动命名避重，勿先调 drive_list），勿重复抓取。拍照传 kind="photo_archive" 和 fields，同轮读外部资料等批准。',
       '- 查发票/名片/合同/文章先用 search_clippings，全文用 drive_read。',
     ] : []),
     '- 直接答疑、查资料、理思路或起草日常文字，勿先追问一堆前提。',

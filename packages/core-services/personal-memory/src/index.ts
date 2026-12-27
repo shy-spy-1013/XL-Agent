@@ -72,6 +72,10 @@ export class PersonalMemoryService {
     return this.store.unpin(id)
   }
 
+  purge(id: string): PersonalMemoryRow {
+    return this.store.purge(id)
+  }
+
   archive(id: string, restoreId?: string): PersonalMemoryRow {
     if (restoreId !== undefined && restoreId.trim().length > 0) {
       return this.store.archiveWithRestore(id, restoreId.trim()).archived

@@ -283,8 +283,17 @@ async function main(): Promise<number> {
         const created = await app.bus.sessionCreate('晓灵对话', { origin: 'assistant' })
         return ensureXiaolingMainSession(app.store).mainSessionId ?? created.sessionId
       },
-      deliverAiTask: ({ sessionId, scheduleId, title, instruction, text }) => {
-        app.assistantTasks.dispatch({
+      inspectDispatch: inputId => {
+        const task = app.assistantTasks.findByIdempotencyKey(inputId)
+        if (!task) return { state: 'missing' }
+        const state = task.status === 'done' ? 'completed'
+          : task.status === 'failed' || task.status === 'cancelled' ? 'failed'
+          : task.status === 'queued' ? 'enqueued' : 'running'
+        return { state, taskId: task.id, detail: task.errorFriendly ?? (task.summary || undefined) }
+      },
+      deliverAiTask: ({ sessionId, inputId, scheduleId, title, instruction, text }) => {
+        const task = app.assistantTasks.dispatch({
+          idempotencyKey: inputId,
           source: 'schedule',
           scheduleId: scheduleId ?? null,
           sourceSessionId: sessionId,
@@ -293,6 +302,7 @@ async function main(): Promise<number> {
           goal: instruction !== undefined && instruction.trim().length > 0 ? instruction : text,
           sourceTurn: null,
         })
+        return { status: 'enqueued', taskId: task.id }
       },
       onError: (error) => {
         process.stderr.write(`${binName}: warning: 定时任务：${error instanceof Error ? error.message : String(error)}\n`)

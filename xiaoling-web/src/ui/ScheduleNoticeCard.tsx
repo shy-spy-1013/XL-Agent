@@ -1,4 +1,4 @@
-import { formatBeijingDateTime, type AssistantScheduleView } from '@personal/assistant-schedule/contract'
+import { formatBeijingDateTime, type DispatchScheduleView as AssistantScheduleView } from '@personal/assistant-schedule/contract'
 import { useEffect, useState, type ReactNode } from 'react'
 import type { ScheduleNoticeView } from '../store/apply-frame.ts'
 import { useAssistantScheduleStore, type ScheduleUiError } from '../store/assistant-schedule-store.ts'
@@ -101,6 +101,7 @@ function ScheduleNoticeCard(props: { notice: ScheduleNoticeView; onOpenSchedules
     return (
       <div data-testid="schedule-card" data-kind={notice.kind} data-state="gone" className="a-card flex flex-wrap items-center gap-x-2 rounded-2xl px-4 py-2.5 text-sm a-text-3">
         <span>{header}「{view.title}」</span>
+        {error && <span>{error.message}</span>}
         <button type="button" onClick={() => open()} className="text-xs underline decoration-dotted underline-offset-2 a-text-2">查看全部定时任务</button>
       </div>
     )
@@ -135,7 +136,7 @@ function ScheduleNoticeCard(props: { notice: ScheduleNoticeView; onOpenSchedules
               type="button"
               data-testid="schedule-card-confirm"
               disabled={busy}
-              onClick={() => void act(() => useAssistantScheduleStore.getState().confirm(id))}
+              onClick={() => void act(() => useAssistantScheduleStore.getState().confirm(view))}
               className={`${BUTTON} a-primary`}
             >
               {busy ? '正在创建…' : '确认创建'}

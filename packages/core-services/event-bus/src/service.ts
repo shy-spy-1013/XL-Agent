@@ -1,3 +1,4 @@
+import type { AssistantScheduleConfirmExpected, AssistantSkillsUndoResult } from './board-contract.ts'
 import type { AssistantSkillsService, PersonalSkillInput, SkillScheduleBinding } from '@personal/assistant-skills'
 import type { AssistantCalendarService, EventFilter, EventInput, SourceInput } from '@personal/assistant-calendar'
 import type { ExtensionInput } from '@personal/assistant-connectors/contract'
@@ -211,7 +212,8 @@ import type {
   AssistantScheduleInboxResponse,
   AssistantScheduleListResponse,
   AssistantScheduleUpdatePatch,
-  AssistantScheduleView,
+  DispatchScheduleView as AssistantScheduleView,
+  AssistantFireStatus,
 } from '@personal/assistant-schedule/contract'
 import type {
   AssistantTasksListResponse,
@@ -889,6 +891,12 @@ export type WorkspaceBindSeamResult =
   | { ok: false; code: string; message: string; binding: WorkspaceBindingSeamView }
 
 export interface PersonalMemorySeam {
+  buildProgressivePromptSection?(): {
+    coreItems: Array<{ id: string; pinned: boolean }>
+    coreIndexItems: Array<{ id: string }>
+    coreOmittedCount: number
+    coreCharBudget: number
+  }
   list(input?: {
     category?: 'preference' | 'profile' | 'project' | 'lesson'
     scope?: string
@@ -960,6 +968,7 @@ export interface PersonalMemorySeam {
   }
   /** 软删；传 `restoreId` 时同事务恢复被这条「更新」替代掉的旧条。 */
   archive(id: string, restoreId?: string): { id: string }
+  purge?(id: string): import('../../personal-memory/src/store.ts').PersonalMemoryRow
   restore(id: string): { memory: { id: string }; pinDropped: boolean; message: string }
   getSettings(): { autoExtractEnabled: boolean }
   setAutoExtractEnabled(enabled: boolean): { autoExtractEnabled: boolean }
@@ -1175,7 +1184,7 @@ export interface AssistantScheduleRpcPort {
   update(id: string, patch: AssistantScheduleUpdatePatch): AssistantScheduleView
   setEnabled(id: string, enabled: boolean): AssistantScheduleView
   remove(id: string): AssistantScheduleView
-  confirm(id: string): Promise<AssistantScheduleView>
+  confirm(id: string, expected?: AssistantScheduleConfirmExpected): Promise<AssistantScheduleView>
   runNow(id: string): Promise<{ schedule: AssistantScheduleView; fireId: string | null }>
   snooze(fireId: string, minutes: number): { dueAt: number }
   inbox(): AssistantScheduleInboxResponse['items']
@@ -1383,9 +1392,11 @@ export interface TaskRuntimeSeam {
     model: string
     reasoningEffort?: string
   } | null
+  setCrossProviderFailover?(enabled: boolean, sessionId?: string): Promise<{ ok: boolean; allowCrossProviderSameModel: boolean }>
   setFallbackModel?(routeId: string | null, sessionId?: string): Promise<{ ok: boolean; fallbackRouteId: string | null }>
   modelCatalog?(sessionId?: string): Promise<{
     fallbackRouteId?: string | null
+    allowCrossProviderSameModel?: boolean
     available: boolean
     reason?: string
     generatedAt: number
@@ -6007,6 +6018,19 @@ export class EventBusService extends TypertRemoteService {
   }
 
 
+  async setCrossProviderFailover(enabled: boolean, sessionId?: string) {
+    const endpoint = 'bus/setCrossProviderFailover'
+    const session = optionalSessionArg(sessionId, endpoint)
+    if (typeof enabled !== 'boolean') throw new RemoteError('bus/invalid-args', '请明确开启或关闭跨服务商切换', { endpoint })
+    const runtime = this.taskRuntime
+    if (!runtime?.setCrossProviderFailover) throw new RemoteError('bus/runtime-unavailable', '当前无法设置跨服务商切换', { endpoint })
+    try {
+      return await runtime.setCrossProviderFailover(enabled, session)
+    } catch (error) {
+      throw new RemoteError('bus/model-invalid', error instanceof Error ? error.message : '跨服务商切换设置失败', { endpoint, reason: 'CROSS_PROVIDER_FAILOVER_REJECTED' })
+    }
+  }
+
   async setFallbackModel(routeId: string | null, sessionId?: string): Promise<{ ok: boolean; fallbackRouteId: string | null }> {
     const endpoint = 'bus/setFallbackModel'
     const session = optionalSessionArg(sessionId, endpoint)
@@ -6212,7 +6236,7 @@ export class EventBusService extends TypertRemoteService {
   assistantSkillsUnbindSchedule(skillId: string) {
     return this.assistantPort('assistantSkills').unbindSchedule(skillId)
   }
-  assistantSkillsUndoWrite(writeId: string) {
+  assistantSkillsUndoWrite(writeId: string): Promise<AssistantSkillsUndoResult> {
     return this.assistantPort('assistantSkills').undoWrite(writeId)
   }
   assistantCalendarBootstrap() {
@@ -6361,7 +6385,7 @@ export class EventBusService extends TypertRemoteService {
   }
 
   /** `bus/assistantScheduleList()`：全部未删除的提醒与 AI 定时任务。 */
-  assistantScheduleList(): AssistantScheduleListResponse {
+  assistantScheduleList(): AssistantScheduleListResponse<AssistantFireStatus> {
     const port = this.taskRuntime?.assistantSchedule
     if (port === undefined) {
       return { available: false, reason: '当前组合未启用定时任务服务', now: Date.now(), items: [] }
@@ -6409,10 +6433,10 @@ export class EventBusService extends TypertRemoteService {
   }
 
   /** `bus/assistantScheduleConfirm({id})`：确认晓灵代建的 AI 任务。 */
-  assistantScheduleConfirm(id?: string): Promise<AssistantScheduleView> {
+  assistantScheduleConfirm(id?: string, expected?: AssistantScheduleConfirmExpected): Promise<AssistantScheduleView> {
     const endpoint = 'bus/assistantScheduleConfirm'
     const scheduleId = EventBusService.requireScheduleId(endpoint, id)
-    return this.assistantScheduleCall(endpoint, (port) => port.confirm(scheduleId))
+    return this.assistantScheduleCall(endpoint, (port) => port.confirm(scheduleId, expected))
   }
 
   /** `bus/assistantScheduleRunNow({id})`：现在执行一次（不影响下一次时间）。 */
@@ -7942,11 +7966,24 @@ export class EventBusService extends TypertRemoteService {
       includeArchived: filters?.includeArchived === true,
       ...(typeof filters?.limit === 'number' ? { limit: filters.limit } : {}),
     })
+    const memory = this.personalMemory.buildProgressivePromptSection?.()
+    const full = new Set(memory?.coreItems.filter(item => item.pinned).map(item => item.id))
+    const index = new Set(memory?.coreIndexItems.map(item => item.id))
     const mergedCounts = this.personalMemory.mergedSourceCounts?.() ?? new Map<string, number>()
-    const items = rows.map((row) => this.personalMemoryItemView(row, mergedCounts.get(row.id), today))
+    const items = rows.map((row) => {
+      const item = this.personalMemoryItemView(row, mergedCounts.get(row.id), today)
+      if (memory && item.status === 'active' && item.pinned) {
+        item.carryMode = full.has(item.id) ? 'full' : index.has(item.id) ? 'index' : 'omitted'
+      }
+      return item
+    })
     return {
       available: true,
       items,
+      pinnedFullCount: full.size,
+      pinnedIndexCount: index.size,
+      pinnedOmittedCount: memory?.coreOmittedCount ?? 0,
+      coreCharBudget: memory?.coreCharBudget ?? 2400,
       pinnedCount: items.filter((item) => item.status === 'active' && item.pinned).length,
       pinnedLimit: 20,
       settings: this.personalMemory.getSettings(),
@@ -8017,6 +8054,21 @@ export class EventBusService extends TypertRemoteService {
         `${endpoint}: ${error instanceof Error ? error.message : '个人记忆不存在'}`,
         { endpoint, memoryId: id },
       )
+    }
+  }
+
+  personalMemoryPurge(memoryId?: string): PersonalMemoryMutationResponse {
+    const endpoint = 'bus/personalMemoryPurge'
+    const id = typeof memoryId === 'string' ? memoryId.trim() : ''
+    if (!id) throw new RemoteError('bus/invalid-args', 'memoryId 不能为空', { endpoint })
+    const service = this.requirePersonalMemory(endpoint)
+    if (!service.purge) throw new RemoteError('bus/personal-memory-unavailable', '当前无法彻底清除记忆', { endpoint })
+    try {
+      service.purge(id)
+      return { ok: true, message: '已彻底清除，无法撤销' }
+    } catch (error) {
+      throw new RemoteError('bus/personal-memory-not-found', error instanceof Error ? error.message : '个人记忆不存在',
+        { endpoint, memoryId: id })
     }
   }
 
@@ -11270,6 +11322,7 @@ markRemote(EventBusService, 'workspaceBind')
 markRemote(EventBusService, 'workspaceUnbind')
 markRemote(EventBusService, 'modelCatalog')
 markRemote(EventBusService, 'setFallbackModel')
+markRemote(EventBusService, 'setCrossProviderFailover')
 markRemote(EventBusService, 'sessionMeter')
 markRemote(EventBusService, 'costDashboard')
 markRemote(EventBusService, 'costSettingsSave')
@@ -11347,6 +11400,7 @@ markRemote(EventBusService, 'memoryList')
 markRemote(EventBusService, 'personalMemoryList')
 markRemote(EventBusService, 'personalMemorySave')
 markRemote(EventBusService, 'personalMemoryArchive')
+markRemote(EventBusService, 'personalMemoryPurge')
 markRemote(EventBusService, 'personalMemoryRestore')
 markRemote(EventBusService, 'personalMemoryUnpin')
 markRemote(EventBusService, 'personalMemoryUndoMerge')

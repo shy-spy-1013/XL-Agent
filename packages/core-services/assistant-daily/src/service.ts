@@ -79,12 +79,53 @@ function ledgerWhere(filter: LedgerFilter, defaultMonth = true) {
   return { terms, where: terms.length ? 'WHERE ' + terms.join(' AND ') : '', values, month }
 }
 
-const TODO = 'id,title,notes,priority,status,due_date AS dueDate,completed_at AS completedAt,created_at AS createdAt,updated_at AS updatedAt'
-const LEDGER = 'id,kind,amount_cents AS amountCents,category,entry_date AS entryDate,note,created_at AS createdAt,updated_at AS updatedAt'
+const TODO = 'id,version,title,notes,priority,status,due_date AS dueDate,completed_at AS completedAt,created_at AS createdAt,updated_at AS updatedAt'
+const LEDGER = 'id,version,kind,amount_cents AS amountCents,category,entry_date AS entryDate,note,created_at AS createdAt,updated_at AS updatedAt'
+
+type ExpectedCreate = { version: number; snapshot: Record<string, unknown> }
+function displayValue(key: string, value: unknown) {
+  if (value == null || value === '') return '无'
+  if (key === 'amountCents') return (Number(value) / 100).toFixed(2) + ' 元'
+  if (key === 'status') return value === 'done' ? '已完成' : '待完成'
+  if (key === 'priority') return value === 'high' ? '重要' : '普通'
+  if (key === 'kind') return value === 'expense' ? '支出' : '收入'
+  return String(value)
+}
 
 export class AssistantDailyService extends LedgerSettings implements AssistantDailyRpcPort {
   constructor(options: { dbPath: string }) {
     super(openDailyStore(options.dbPath))
+  }
+
+  undoCreateTodo(id: string, expected: ExpectedCreate) {
+    return this.undoCreate('todos', id, expected, {
+      title: '标题', notes: '备注', priority: '优先级', status: '状态', dueDate: '截止日期',
+    })
+  }
+
+  undoCreateLedger(id: string, expected: ExpectedCreate) {
+    return this.undoCreate('ledger_entries', id, expected, {
+      kind: '收支方向', amountCents: '金额', category: '分类', entryDate: '日期', note: '备注',
+    })
+  }
+
+  private undoCreate(table: 'todos' | 'ledger_entries', id: string, expected: ExpectedCreate, fields: Record<string, string>) {
+    return this.write(() => {
+      const columns = table === 'todos' ? TODO : LEDGER
+      const current = this.db.prepare(`SELECT ${columns} FROM ${table} WHERE id=?`).get(id)
+      if (!current) return { status: 'missing' as const }
+      const diffs = Object.entries(fields).flatMap(([key, field]) => {
+        const before = expected.snapshot[key]
+        const after = current[key]
+        return before === after ? [] : [{ field, before: displayValue(key, before), after: displayValue(key, after) }]
+      })
+      if (current.version !== expected.version && !diffs.length) {
+        diffs.push({ field: '版本', before: String(expected.version), after: String(current.version) })
+      }
+      if (diffs.length) return { status: 'conflict' as const, current, diffs }
+      this.db.prepare(`DELETE FROM ${table} WHERE id=?`).run(id)
+      return { status: 'undone' as const }
+    })
   }
 
   close() {
@@ -118,7 +159,7 @@ export class AssistantDailyService extends LedgerSettings implements AssistantDa
     const row = todoFields(patch, old)
     const now = Date.now()
     const completed = row.status === 'done' ? old.completedAt ?? now : null
-    return this.db.prepare(`UPDATE todos SET title=?,notes=?,priority=?,due_date=?,status=?,completed_at=?,updated_at=?
+    return this.db.prepare(`UPDATE todos SET version=version+1,title=?,notes=?,priority=?,due_date=?,status=?,completed_at=?,updated_at=?
       WHERE id=? RETURNING ${TODO}`).get(row.title, row.notes, row.priority, row.dueDate, row.status, completed, now, id) as unknown as TodoItemView
   }
 
@@ -216,7 +257,7 @@ export class AssistantDailyService extends LedgerSettings implements AssistantDa
         check(target, '请填写分类名称。')
         for (const kind of new Set(rows.map(row => row.kind))) this.requireCategory(kind, target)
       }
-      const update = this.db.prepare('UPDATE ledger_entries SET category=COALESCE(?,category),note=?,updated_at=? WHERE id=?')
+      const update = this.db.prepare('UPDATE ledger_entries SET version=version+1,category=COALESCE(?,category),note=?,updated_at=? WHERE id=?')
       const now = Date.now()
       for (const row of rows) {
         const next = text === undefined ? row.note : noteMode === 'append' ? [row.note, text].filter(Boolean).join(' · ') : text
@@ -242,7 +283,7 @@ export class AssistantDailyService extends LedgerSettings implements AssistantDa
       const old = this.db.prepare(`SELECT ${LEDGER} FROM ledger_entries WHERE id=?`).get(id) as unknown as LedgerEntryView | undefined
       check(old, '这笔账已不存在，请刷新。')
       const row = ledgerFields(patch, old)
-      return this.db.prepare(`UPDATE ledger_entries SET kind=?,amount_cents=?,category=?,entry_date=?,note=?,updated_at=?
+      return this.db.prepare(`UPDATE ledger_entries SET version=version+1,kind=?,amount_cents=?,category=?,entry_date=?,note=?,updated_at=?
         WHERE id=? RETURNING ${LEDGER}`).get(row.kind, row.amountCents, this.requireCategory(row.kind, row.category), row.entryDate, row.note, Date.now(), id) as unknown as LedgerEntryView
     })
   }

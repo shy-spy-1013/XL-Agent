@@ -13,6 +13,7 @@
     "friends": "node --env-file-if-exists=.env apps/friends/src/main.ts",
     "typecheck": "tsc --noEmit && pnpm --filter @personal/xiaoling-web typecheck",
     "test": "vitest run",
+    "eval:gate": "node evals/assistant-memory/gate.ts",
     "eval:memory": "node evals/assistant-memory/cli.ts"
   },
   "devDependencies": {

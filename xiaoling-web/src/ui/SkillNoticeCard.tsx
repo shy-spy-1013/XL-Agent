@@ -8,7 +8,10 @@ export const smallButton = 'a-hover a-border-strong rounded-xl border px-3 py-2 
 export const badge = 'a-surface-2 a-text-2 w-fit rounded-full px-2.5 py-1 text-xs'
 const kinds = { todo: '待办', ledger: '账单', calendar: '日程' }
 
-function WriteRow({ write }: { write: SkillRecordedWrite }) {
+function WriteRow({ write: original }: { write: SkillRecordedWrite }) {
+  const write = useSkills(s => s.receipts[original.writeId]) ?? original
+  const conflict = write.undoConflict
+  const missing = write.undoState === 'missing'
   const ready = useSkills(s => !!s.data && !s.loading && !s.error)
   const undone = useSkills(s => s.undone.has(write.writeId)) || write.undone
   const [busy,setBusy] = useState(false)
@@ -24,10 +27,15 @@ function WriteRow({ write }: { write: SkillRecordedWrite }) {
     <div className="flex items-center gap-2">
       <span className={badge}>{kinds[write.kind]}</span>
       <span className="min-w-0 flex-1">{displayText(write.label)}</span>
-      <button className={smallButton} disabled={busy || undone || !ready} onClick={() => void undo()}>
-        {undone ? '已撤销' : busy ? '撤销中…' : '撤销'}
+      <button className={smallButton} disabled={busy || undone || !ready || !!conflict || missing} onClick={() => void undo()}>
+        {conflict ? '未撤销' : missing ? '已不存在' : undone ? '已撤销' : busy ? '撤销中…' : '撤销'}
       </button>
     </div>
+    {conflict && <div className="a-warn mt-2 rounded-xl p-2 text-xs">
+      <p>{displayText(conflict.message)}</p>
+      {conflict.diffs.map(d => <p key={d.field}>{d.field}　原值「{displayText(d.before)}」　现值「{displayText(d.after)}」</p>)}
+    </div>}
+    {write.undoNote && <p className="a-text-2 text-xs">{displayText(write.undoNote)}</p>}
     {error && !undone && <ErrorBox error={error} />}
   </li>
 }

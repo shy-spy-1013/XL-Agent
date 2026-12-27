@@ -1387,7 +1387,9 @@ function FallbackModelCard({ catalog, candidates, disabled, sessionId, ensureSes
   ensureSession: AddModelPanelProps['onEnsureSession']
 }) {
   const save = useSettingsStore(state => state.setFallbackModel)
-  const [pending, setPending] = useState<string | null>(null)
+  const saveCross = useSettingsStore(state => state.setCrossProviderFailover)
+  const [crossError, setCrossError] = useState(false)
+  const [pending, setPending] = useState<string | boolean | null>(null)
   const [saved, setSaved] = useState(false)
   const [error, setError] = useState<CatalogFailure | null>(null)
   // 旧配置可能使用完整的 provider/model，而当前目录为同一路线提供别名。
@@ -1403,14 +1405,16 @@ function FallbackModelCard({ catalog, candidates, disabled, sessionId, ensureSes
     return () => window.clearTimeout(timer)
   }, [saved])
 
-  async function update(value: string) {
+  async function update(value: string | boolean) {
     if (pending !== null || disabled) return
     setPending(value)
+    setCrossError(typeof value === 'boolean')
     setError(null)
     setSaved(false)
     try {
       const target = sessionId ?? await ensureSession?.()
-      const failure = target ? await save(value || null, target)
+      const failure = target
+        ? typeof value === 'boolean' ? await saveCross(value, target) : await save(value || null, target)
         : { code: 'session/unavailable', message: '未能连接到当前对话。' }
       setError(failure)
       setSaved(!failure)
@@ -1428,17 +1432,17 @@ function FallbackModelCard({ catalog, candidates, disabled, sessionId, ensureSes
         <span className="a-text-2" role="status">{pending !== null ? '保存中…' : saved ? '已保存' : ''}</span>
       </div>
       <p className="a-text-2 mt-1.5 leading-relaxed">
-        遇到限流或临时波动，晓灵会先自动重试，再优先换到同款模型的其他线路。只有你指定的模型才会用来兜底，绝不擅自换用更贵的模型。
+        默认仅在当前服务商内自动重试。你可以指定备用模型，也可以单独开启跨服务商的同款模型切换。
       </p>
       <select
         id="fallback-model"
         data-testid="fallback-model-select"
         className="a-border a-surface a-text mt-3 block min-h-11 w-full min-w-0 max-w-full truncate rounded-xl border px-3 text-sm disabled:cursor-not-allowed disabled:opacity-70"
-        value={pending ?? current}
+        value={typeof pending === 'string' ? pending : current}
         disabled={empty || disabled || pending !== null}
         onChange={event => void update(event.target.value)}
       >
-        <option value="">不自动切换（仅同款线路重试）</option>
+        <option value="">不自动切换（仅当前服务商重试）</option>
         {unavailable && <option disabled value={current}>已保存（当前不可选）· {currentName}</option>}
         {candidates.map(model => (
           <option key={model.routeId} value={model.routeId}>
@@ -1446,10 +1450,21 @@ function FallbackModelCard({ catalog, candidates, disabled, sessionId, ensureSes
           </option>
         ))}
       </select>
+      <label className="a-text mt-3 flex min-h-11 items-center gap-2 text-sm">
+        <input type="checkbox" data-testid="cross-provider-failover-toggle" aria-describedby="cross-provider-privacy"
+          className="size-4 shrink-0" disabled={disabled || pending !== null}
+          checked={typeof pending === 'boolean' ? pending : catalog.allowCrossProviderSameModel === true}
+          onChange={event => void update(event.target.checked)} />
+        允许自动切到其他服务商的同款模型
+      </label>
+      <p id="cross-provider-privacy" className="a-text-2 pl-6 leading-relaxed">
+        默认关闭；开启后，主线路繁忙时会把本次请求发往其他已配置服务商的同名模型。
+        {catalog.allowCrossProviderSameModel && !current && '即使上方未指定备用模型，也会尝试切换同款。'}
+      </p>
       {empty && <p className="a-text-2 mt-2 leading-relaxed">再添加一条可用接口后，可在这里指定主线路繁忙时的备用模型</p>}
       {error && (
         <div role="alert" className="a-err-banner mt-2 rounded-xl border px-3 py-2">
-          备用模型没有保存，请稍后重试。
+          {crossError ? '跨服务商切换设置没有保存' : '备用模型没有保存'}，请稍后重试。
           <TechnicalCodeDetails testId="fallback-model-error" code={error.code} message={error.message}
             className="mt-1 [&_button]:min-h-9 [&_button]:text-xs" />
         </div>

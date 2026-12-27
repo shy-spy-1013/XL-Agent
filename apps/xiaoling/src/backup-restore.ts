@@ -38,5 +38,8 @@ export function restoreXiaolingHome({ backupDir, ...input }: RestoreInput & { ba
     moves.push({ from, dest })
   }
   for (const { from, dest } of moves) renameSync(from, dest)
-  return result
+  return {
+    ...result,
+    memory_restore_note: '备份恢复按快照生成时刻原样还原个人记忆库；快照之后移出或彻底清除的记忆在旧快照中仍会按当时状态出现，不会自动重放后续删除操作。',
+  }
 }

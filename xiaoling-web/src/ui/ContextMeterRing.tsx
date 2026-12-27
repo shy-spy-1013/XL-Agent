@@ -322,6 +322,17 @@ export function ContextMeterRing(props: ContextMeterRingProps) {
                 {/* 费用区 */}
                 <div data-testid="context-meter-cost-section" className="space-y-1.5">
                   <h4 className="mb-1.5 text-sm font-semibold">费用</h4>
+                  {snapshot.sessionCost.unpricedCostLimitWarning && (
+                    <p role="status" className="a-warn rounded-lg border p-2 text-xs leading-relaxed">
+                      {snapshot.sessionCost.unpricedCostLimitWarning}
+                    </p>
+                  )}
+                  {snapshot.sessionCost.unpricedCalls > 0 && snapshot.sessionCost.pricedCoveragePercent !== undefined &&
+                    <p className="text-xs">已计价 {snapshot.sessionCost.pricedCoveragePercent}% · 未定价 {snapshot.sessionCost.unpricedTokens} 词元</p>}
+                  {!!snapshot.sessionCost.inFlightTokens && <p className="text-xs">
+                    全部进行中预留 {snapshot.sessionCost.inFlightTokens} 词元 · 预计 ${((snapshot.sessionCost.inFlightMicroUsd ?? 0) / 1e6).toFixed(4)}
+                    {!!snapshot.sessionCost.inFlightUnpricedCount && `，另有 ${snapshot.sessionCost.inFlightUnpricedCount} 次未定价`}
+                  </p>}
                   {snapshot.sessionCost.pricingSource === 'plan' ? (
                     <>
                       <div className="flex items-baseline justify-between gap-3 text-[13px]">

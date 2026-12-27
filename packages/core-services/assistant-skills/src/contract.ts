@@ -21,6 +21,7 @@ export interface PersonalSkillInput {
 export interface PersonalSkillView extends Required<PersonalSkillInput> {
   mailFilter: MailTriggerFilter | null
   linkedScheduleId: string | null
+  linkedScheduleOwned?: boolean
   version: number
   createdAt: number
   updatedAt: number
@@ -35,6 +36,12 @@ export type SkillRecordedWrite = {
   targetId: string
   label: string
   undone?: boolean
+  expectedVersion?: number
+  snapshot?: Record<string, unknown>
+  undoState?: 'idle' | 'undoing' | 'undone' | 'conflict' | 'missing'
+  undoConflict?: { message: string; diffs: Array<{ field: string; before: string; after: string }> }
+  undoUpdatedAt?: number
+  undoNote?: string
 }
 export interface SkillNoticePayload {
   kind: 'created' | 'updated' | 'executed'

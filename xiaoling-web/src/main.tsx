@@ -5,6 +5,7 @@ import { startSession } from './session.ts'
 import { useChatStore } from './store/chat-store.ts'
 import './styles.css'
 import 'highlight.js/styles/github.css'
+import './ui/surfaces.css'
 
 const container = document.getElementById('root')
 if (container === null) throw new Error('#root 不存在：index.html 被改坏了')

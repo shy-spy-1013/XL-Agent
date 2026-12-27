@@ -122,7 +122,7 @@ export function buildAssistantCompactionPrompt(input: {
     COMPACTION_MERGE_RULE,
     '- 含实质信息（决策、金额、预算、否决、人名、编号、日期等）的段必须覆盖到 create/update。纯闲聊流水账可省略不写，不必逐条枚举 ignored。create/update 逐卡填写 sourceRanges，示例 [1,2] 须替换为实际段号，逐段照抄，禁止用大区间跨段概括。不同话题分卡。',
     '- 仅寒暄或无新信息的重复可填 ignored:[{"range":[首序号,末序号],"reason":"具体理由"}]。绝不能空提炼。',
-    '- 预算硬顶、否决、要求、决定必须另填 constraints:[{"kind":"budget|veto|requirement|decision 四选一","content":"逐字引用用户完整约束短句","sourceSeq":本段首序号}]。只填新增，旧约束默认继承。',
+    '- 预算硬顶、否决、要求、决定必须另填 constraints:[{"kind":"budget|veto|requirement|decision 四选一","content":"逐字引用用户完整约束短句","sourceSeq":本段首序号}]。句中预算、明确限制与撤销也要逐字写入。每段都须在卡片中保留用户原话的关键词或编号。只填新增，旧约束默认继承。',
     '- 仅 update 且用户明确推翻才填 supersede:[{"id":"旧约束编号","supersededBySeq":真人原话首序号}]。改预算须同时添加包含新金额的 budget。严禁从回复推断。',
     '- 若讨论涉及用户上传的长文档或压缩包，请在 detail 的精确信息中写明文件名与关键数据（不要抄大段附件原文）；模型后续仍可通过 read_attachment 重读原文。',
     '- 不要把系统提示词或个人记忆库规则写进事件卡。',
@@ -343,29 +343,41 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 // 失效比新增更严格：只接受指向原对象的明确改口，含猜测、引用或否定时留待核对。
 const UNCERTAIN_CHANGE = /[?？“”「」"'‘’]|如果|假如|假设|是否|能否|可否|不想|不再提高|不要|别|不允许|暂不|不能|并未|不改|考虑|建议|例如|比如|他说|她说|的话|吗|行不行|好不好|没说|不确定/u
-const BUDGET_CHANGE = /^(.*?)(?:预算|上限|硬顶|限额)(?:上限|硬顶)?\s*(?:提高|提|降|调高|调低|上调|下调|改|调整|增加|放宽|追加)(?:到|至|为)\s*[¥￥]?[\d一二三四五六七八九十百千万.]+(?:元|块|人民币)?(?:以内|了)?$/u
+const BUDGET_CHANGE = /^(.*?)(?:预算|上限|硬顶|限额)(?:上限|硬顶)?\s*(?:提高|提|降|调高|调低|上调|下调|改|调整|增加|放宽|追加)(?:到|至|为)\s*[¥￥]?[\d,一二三四五六七八九十百千万.]+(?:元|块|人民币)?(?:以内|了)?$/u
+
+function splitClauses(text: string): string[] {
+  return text.split(/[。；;！!\n，]|(?<!\d),|,(?!\d)/u)
+}
 
 function withoutLead(text: string): string {
   return text.trim().replace(/^(?:这次|现在)?(?:我决定|我确认|我|决定|确认|请)?(?:把|将)?\s*/u, '')
 }
 
 function explicitChange(old: EpisodeConstraint, text: string, additions: NewConstraint[], seq: number): boolean {
-  if (seq <= old.sourceSeq || UNCERTAIN_CHANGE.test(text)) return false
-  const clauses = text.split(/[。；;！!\n，,]/u).map(withoutLead)
+  if (seq <= old.sourceSeq) return false
+  const clauses = splitClauses(text).map(withoutLead)
   if (old.kind === 'budget') {
     const scope = withoutLead(old.content).split(/预算|上限|硬顶|限额/u)[0]!.trim()
     return additions.some(c => {
       if (c.kind !== 'budget' || c.sourceSeq !== seq || c.content === old.content) return false
       const quote = withoutLead(c.content).replace(/[。！!]$/u, '')
       const change = BUDGET_CHANGE.exec(quote)
-      return change !== null && change[1]!.trim() === scope && clauses.includes(quote)
+      const index = clauses.indexOf(quote)
+      if (!change || change[1]!.trim() !== scope || index < 0) return false
+      return clauses.every((line, i) => {
+        // 改价后的独立否决不否定改价本身，仍检查条件、引文和对改价的否定。
+        const separateVeto = i > index && /^不要(?:预?订|买|选|外发|转发|发送|公开).+/u.test(line)
+          && !/预算|上限|硬顶|限额/u.test(line)
+        return !UNCERTAIN_CHANGE.test(separateVeto ? line.slice(2) : line)
+      })
     })
   }
+  if (UNCERTAIN_CHANGE.test(text)) return false
   if (old.kind === 'veto') {
     return clauses.some(line => {
       const target = /^(?:可以|改为)?(?:恢复|允许|重新启用|重新接受|重新允许|重新采用|取消对|不再排除|不再否决)\s*(.+?)\s*(?:的否决|的限制|的禁令|了)?$/u.exec(line)?.[1]
       if (!target || target.length < 2) return false
-      const subject = withoutLead(old.content).split(/[，,。；;]|因为|原因/u)[0]!
+      const subject = splitClauses(withoutLead(old.content))[0]!.split(/因为|原因/u)[0]!
         .replace(/^(?:明确|已)?(?:否决|排除|禁止|不选|不要|不允许|不同意|拒绝)\s*/u, '').trim()
       return subject === target
     })
@@ -406,31 +418,74 @@ function readConstraintDelta(entry: Record<string, unknown>, turns: EpisodeTurn[
         && !supersede.some(s => s.id === old.id && s.supersededBySeq === seq)) return null
     }
   }
-  // 对可确定的硬顶和否决不允许只放入可截断的 detail。
+  return { constraints, supersede }
+}
+
+const REVOCATION = /撤销|取消|撤回|作废|停用|暂停|删掉|不再|删除|\b(?:cancel|revoke|undo)\b/iu
+const RESTRICTION = /否决|排除|禁止|只限|仅限|(?<![特区级识类分告性])别(?!人|忘|的)|勿|不得|不可|不要|不准|不允许|不能|严禁|不许|仅供|只许|只准|只允许|仅允许|不得外发|不外发|禁止外传|不外传|仅在本机|只在本机|仅本机|只给|只发给|仅发给|不发给|\b(?:don['’]t|do not|never|only|must not|no(?!\s+problem\b)\s+)/iu
+const UNCERTAIN_CONSTRAINT = /[?？“”「」『』"‘]|(?<![a-z])['’]|['’](?![a-z])|如果|假如|假设|是否|能否|可否|没说|不确定|[他她]们?说|对方说|转述|比如|例如|的话$|吗$|好不好|行不行/iu
+
+function mandatoryKind(clause: string): 'budget' | 'veto' | undefined {
+  const hardBudget = /(?:预算|限额|最高预算|经费|budget)(?:上限|硬顶|最多|为|不超过|不得超过|封顶|控制在|限制在|不能超过|不高于|不超|只有|是|of|limit|:|：|\s)*[¥￥$]?\s*[\d零一二三四五六七八九十百千万两]/iu.test(clause)
+  if (hardBudget) return 'budget'
+  if (RESTRICTION.test(clause) || REVOCATION.test(clause)) return 'veto'
+}
+
+export function extractMandatoryConstraints(turns: readonly EpisodeTurn[]): NewConstraint[] {
+  const constraints: NewConstraint[] = []
   for (const { range: [seq], userText } of turns) {
-    for (const clause of userText.split(/[。；;！!\n，,]/u).map(withoutLead)) {
-      if (UNCERTAIN_CHANGE.test(clause)) continue
-      const hardBudget = /^(?:预算(?:上限|硬顶|最多|不超过|不得超过|封顶)|最高预算)\s*[为是:：]?\s*[¥￥]?[\d一二三四五六七八九十百千万]/u.test(clause)
-      const veto = /^(?:明确)?(?:否决|排除|禁止).+/u.test(clause)
-      if (!hardBudget && !veto) continue
-      const kind = hardBudget ? 'budget' : 'veto'
-      const matches = (c: NewConstraint) => c.kind === kind && c.content.includes(clause)
-      if (!constraints.some(c => c.sourceSeq === seq && matches(c))
-        && !previous?.constraints?.some(c => c.status === 'active' && matches(c))) return null
+    // 先遮住引文，避免其中的逗号把转述拆成独立指令。
+    const text = userText.replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|‘[^’]*’|(?<![a-z])'[^']*'(?![a-z])/giu, '"')
+    for (const raw of splitClauses(text)) {
+      if (UNCERTAIN_CONSTRAINT.test(raw)) continue
+      const clause = withoutLead(raw.trim().replace(/^【[^】]*】\s*/u, ''))
+      if (!clause || UNCERTAIN_CONSTRAINT.test(clause)) continue
+      const colon = clause.search(/：|(?<!\d):(?!\d|\/\/)/u)
+      const tail = colon < 0 ? '' : clause.slice(colon + 1).trim()
+      const tailKind = tail ? mandatoryKind(tail) : undefined
+      const content = tailKind ? tail : clause
+      const kind = tailKind ?? mandatoryKind(clause)
+      if (kind && userText.includes(content)) constraints.push({ kind, content, sourceSeq: seq })
     }
   }
-  return { constraints, supersede }
+  return constraints
 }
 
 export function canIgnore(turn: EpisodeTurn): boolean {
   const evidence = /选[择定中A-Za-z一二三]|放弃|改用|定了|保留|报价|成本|预算|金额|费用|方案|取舍|排除|否决|决定|确定|批准|选用|上限|下限|必须|不要|禁止|不能|改为|恢复|同意|就按|就选|拍板|[¥￥$]|[\d一二三四五六七八九十百千万]+\s*(?:元|块|万|亿|美元|人民币)|budget|veto|decid/iu
   const text = turn.userText + '\n' + turn.reply
-  return !evidence.test(text)
+  return !evidence.test(text) && !REVOCATION.test(text) && !RESTRICTION.test(text)
+    && !/授权|许可|允许|准许|外发|本机|本地|承诺|交付|截止|提交|答应|保证|限额|发往|收件方|面向|上交|发到|发至|交给|不得超过|不超过|受众|联系人|收件人|抄送|发给|转给|给.{1,12}发|客户|同事|老板|团队|内部|公开|私密|@|\b(?:authorize|permission|approve|deadline|deliver|recipient|contact|limit|send)\b/iu.test(text)
+    && !/今晚|今天|下午|晚上|上午|中午|凌晨|星期|礼拜|[零一二三四五六七八九十两\d]{1,3}月[零一二三四五六七八九十两\d]{1,3}[日号]|[零一二三四五六七八九十两\d]+[时点]|\d{1,2}[:：]\d{2}|\d{4,}|[选要挑用]\s*第\s*[一二三四五六七八九十\d]|这个不|那个不/u.test(text)
     && !/[A-Za-z]{1,4}-?\d{2,}/u.test(text)
     && !/\d{4}[-/年]\d{1,2}|下周|月底|下月初|明天|后天|周[一二三四五六日天]|点半|\d+\s*点/u.test(text)
     && !/师傅|工长|店长|房东|销售|经理|医生|老师|爸妈|父母|老婆|老公|女儿|儿子/u.test(text)
     && !/硬顶|封顶|红线|绝对不|绝不|严禁|不考虑|不装|不订|不吃|过敏/u.test(text)
     && !/https?:\/\//iu.test(text)
+}
+
+const STOP_WORDS = new Set('这个 那个 我们 你们 他们 可以 需要 请你 帮我 给我 还是 一个 一下 这次 现在 关于 已经 就是 然后 以及 进行 the and that this for with you are please'.split(' '))
+
+function sharesAnchor(userText: string, body: string): boolean {
+  const text = userText.normalize('NFKC').toLowerCase()
+  const card = body.normalize('NFKC').toLowerCase()
+  const tokens = new Set(card.match(/[a-z]+-?\d+|\d+(?:\.\d+)?|[a-z]{3,}/gu))
+  for (const token of text.match(/[a-z]+-?\d+|\d+(?:\.\d+)?|[a-z]{3,}/gu) ?? []) {
+    if (!STOP_WORDS.has(token) && tokens.has(token)) return true
+  }
+  for (const [, pair] of text.matchAll(/(?=(\p{Script=Han}{2}))/gu)) {
+    if (pair && !STOP_WORDS.has(pair) && card.includes(pair)) return true
+  }
+  return false
+}
+
+export function missingEpisodeAnchors(turns: readonly EpisodeTurn[], eventDate: string): CreateEpisodeInput[] {
+  return turns.filter(t => !canIgnore(t)).map(t => {
+    const label = '[seq ' + t.range.join('-') + ']'
+    const quote = neutralizeEpisodeFenceMarkers(Array.from(t.userText).slice(0, 80).join(''))
+    return { eventDate, headline: label + ' 待核对原话', detail: label + ' ' + quote,
+      sourceRanges: [t.range], status: 'active' }
+  })
 }
 
 /** 对照实际 surface 上的轮次白名单逐项验收。保留通过的增量，只接受未覆盖轮次的补充。 */
@@ -477,12 +532,28 @@ export function validateEpisodeCoverage(
         continue
       }
       const update = parsed.value.update[0]
-      const delta = readConstraintDelta(raw, [...ranges], update && byId.get(update.id))
+      const previous = update && byId.get(update.id)
+      const sources = [...ranges]
+      const delta = readConstraintDelta(raw, sources, previous)
       if (!delta || (update && seenUpdates.has(update.id))) {
         error = '约束缺少明确用户原话或更新重复'
         continue
       }
-      const sourceRanges = [...ranges].map(t => t.range)
+      const card = update ?? parsed.value.create[0]!
+      const body = [card.headline, card.detail, ...delta.constraints.map(c => c.content)].join(' ')
+      if (sources.some(t => !canIgnore(t) && !sharesAnchor(t.userText, body))) {
+        error = '来源错挂：每段须保留用户原话中的实体、编号或限制词'
+        continue
+      }
+      // 只在模型自身的来源通过核验后补挂原文，避免补入的约束替错挂卡片提供依据。
+      for (const required of extractMandatoryConstraints(sources)) {
+        const matches = (c: NewConstraint) => (c.kind === 'budget') === (required.kind === 'budget')
+          && c.content.includes(required.content)
+        if (previous?.constraints?.some(c => c.status === 'active' && matches(c))
+          || delta.constraints.some(c => c.sourceSeq === required.sourceSeq && matches(c))) continue
+        delta.constraints.push(required)
+      }
+      const sourceRanges = sources.map(t => t.range)
       if (update) {
         seenUpdates.add(update.id)
         const prior = accepted.update.find(u => u.id === update.id)

@@ -612,16 +612,13 @@ export class PersonalMemoryStore {
   private readonly db: DatabaseSync
   readonly now: () => number
   private closed = false
-  // 与库实例同寿命。提交后才失效，纯召回计数和只刷新 updatedAt 的重复保存不失效。
-  private mutationRevision = 0
-
   getMutationRevision(): number {
-    return this.mutationRevision
+    return Number(this.getMeta('mutation_revision') ?? '0')
   }
 
   private commitMemoryChange(changed = true): void {
+    if (changed) this.db.exec("UPDATE personal_memory_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'mutation_revision'")
     this.db.exec('COMMIT')
-    if (changed) this.mutationRevision++
   }
 
   constructor(options: PersonalMemoryStoreOptions) {
@@ -726,6 +723,7 @@ export class PersonalMemoryStore {
       this.db.exec('ROLLBACK')
       throw error
     }
+    this.db.exec("INSERT OR IGNORE INTO personal_memory_meta(key, value) VALUES ('mutation_revision', '0')")
     this.db.prepare("INSERT OR IGNORE INTO personal_memory_meta(key, value) VALUES ('auto_extract_enabled', '1')").run()
   }
 
@@ -1318,16 +1316,51 @@ export class PersonalMemoryStore {
     return row
   }
 
+  activeMergedSourceIds(): Set<string> {
+    const rows = this.db.prepare(`SELECT m.source_id FROM personal_memory_merges m
+      JOIN personal_memories pm ON pm.id = m.merged_id WHERE pm.status = 'active'`).all()
+    return new Set(rows.map(row => String(row.source_id)))
+  }
+
+  purge(id: string): PersonalMemoryRow {
+    this.db.exec('BEGIN IMMEDIATE')
+    let current: PersonalMemoryRow | undefined
+    try {
+      current = this.get(id)
+      if (!current) throw new Error('要彻底清除的个人记忆不存在')
+      this.db.prepare('DELETE FROM personal_memory_fts WHERE memory_id = ?').run(id)
+      this.db.prepare('DELETE FROM personal_memory_session_recalls WHERE memory_id = ?').run(id)
+      this.db.prepare('DELETE FROM personal_memory_day_recalls WHERE memory_id = ?').run(id)
+      this.db.prepare('DELETE FROM personal_memory_merges WHERE merged_id = ? OR source_id = ?').run(id, id)
+      this.db.prepare('UPDATE personal_memories SET replaces_id = NULL WHERE replaces_id = ?').run(id)
+      this.db.prepare('DELETE FROM personal_memories WHERE id = ?').run(id)
+      this.commitMemoryChange(true)
+    } catch (error) {
+      try { this.db.exec('ROLLBACK') } catch { /* 保留清除失败的原始错误。 */ }
+      throw error
+    }
+    if (current.status === 'active' && current.pinned) this.tryFillPendingCriticalPins()
+    return current
+  }
+
   archive(id: string): PersonalMemoryRow {
-    const current = this.get(id)
-    if (current === undefined) throw new Error('要删除的个人记忆不存在')
-    const now = this.now()
-    this.db.prepare("UPDATE personal_memories SET status = 'archived', updated_at = ? WHERE id = ?").run(now, id)
-    if (current.status === 'active') this.mutationRevision++
-    if (current.pinned) this.fillPendingCriticalPins()
-    const row = this.get(id)
-    if (row === undefined) throw new Error('删除个人记忆失败：条目无法读回')
-    this.syncFts(row)
+    this.db.exec('BEGIN IMMEDIATE')
+    let row: PersonalMemoryRow
+    try {
+      const current = this.get(id)
+      if (!current) throw new Error('要删除的个人记忆不存在')
+      row = current
+      if (current.status === 'active') {
+        this.db.prepare("UPDATE personal_memories SET status = 'archived', updated_at = ? WHERE id = ?").run(this.now(), id)
+        row = this.get(id)!
+        this.syncFts(row)
+      }
+      this.commitMemoryChange(current.status === 'active')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+    if (row.pinned) this.fillPendingCriticalPins()
     return row
   }
 
@@ -1900,6 +1933,7 @@ export class PersonalMemoryStore {
     const others = rows.filter((row) => !row.pinned)
     const stamp = new Date(this.now()).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
     const lines: string[] = ['# 个人记忆备份', '', `> 导出时间：${stamp} · 共 ${rows.length} 条（常驻记忆 ${pinned.length} 条）`, '']
+    lines.push('> 导出为当前时刻快照，不会同步后续删除或修改。', '')
     lines.push('## 📌 常驻记忆（每次对话都会带上）', '')
     if (pinned.length === 0) lines.push('（暂无）')
     for (const row of pinned) lines.push(`- [${categoryLabel(row.category)}] ${row.content}（${row.scopeLabel}）`)

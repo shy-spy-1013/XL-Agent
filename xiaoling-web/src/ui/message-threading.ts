@@ -1,3 +1,4 @@
+import { markdownToCleanPlainText } from './clipboard.ts'
 import type { AssistantTaskView } from '@personal/assistant-tasks/contract'
 import type { ChatState, MessageView } from '../store/apply-frame.ts'
 import type { ConversationRow } from './conversation-projection.ts'
@@ -29,8 +30,8 @@ function userText(message: MessageView): string {
   return file && (!text || text === '（发送了文件附件）') ? `附件：${file.name}` : text
 }
 
-function targetOf(targetSeq: number, parts: string[]): ReplyTarget | undefined {
-  const fullText = parts.filter(Boolean).join(' / ').replace(/\s+/gu, ' ').trim()
+function targetOf(targetSeq: number, raw: string): ReplyTarget | undefined {
+  const fullText = raw.replace(/\s+/gu, ' ')
   if (!fullText) return undefined
   const limit = 120
   if (fullText.length > limit) {
@@ -55,11 +56,15 @@ export function deriveMessageThreading(
   rows: readonly ConversationRow[],
   tasks: readonly Pick<AssistantTaskView, 'id' | 'source' | 'sourceTurn'>[] = [],
 ) {
+  const originalBySeq = new Map<number, string>()
   const firstSeq = new Map<number, number>()
   const markFirst = (turn: number, seq: number) => {
     firstSeq.set(turn, Math.min(firstSeq.get(turn) ?? seq, seq))
   }
   for (const m of chat.messages) {
+    if (m.seq !== undefined && m.status === 'settled' && (m.role === 'user' || m.role === 'assistant')) {
+      originalBySeq.set(m.seq, m.text)
+    }
     if (m.role === 'assistant' && m.status === 'settled' && m.turn !== undefined && m.seq !== undefined) {
       markFirst(m.turn, m.seq)
     }
@@ -106,6 +111,7 @@ export function deriveMessageThreading(
 
   // 流式刷新时不为普通问答切分长文本，同一段原话只生成一次摘要。
   const targets = new Map<number, ReplyTarget>()
+  const runOriginalBySeq = new Map<number, string>()
   const replyToByRowKey = new Map<string, ReplyTarget>()
   const repliesByUserSeq = new Map<number, Reply[]>()
   const visibleUsers = new Set<number>()
@@ -137,8 +143,11 @@ export function deriveMessageThreading(
     if (reply.kind === 'assistant' && adjacent === anchor.targetSeq) continue
     let target = targets.get(anchor.targetSeq)
     if (!target) {
-      target = targetOf(anchor.targetSeq, chat.messages.slice(anchor.start, anchor.end).map(userText))
+      const raw = chat.messages.slice(anchor.start, anchor.end).map(userText).filter(Boolean).join(' / ').trim()
+      target = targetOf(anchor.targetSeq, raw)
       if (!target) continue
+      // 合并原话的换行仅用于展示，引用锚点仍使用原有的单行摘要。
+      if (raw !== (target.fullText ?? target.targetText)) runOriginalBySeq.set(anchor.targetSeq, raw)
       targets.set(anchor.targetSeq, target)
     }
     replyToByRowKey.set(row.key, target)
@@ -146,5 +155,37 @@ export function deriveMessageThreading(
     replies.push(reply)
     repliesByUserSeq.set(target.targetSeq, replies)
   }
-  return { replyToByRowKey, repliesByUserSeq }
+  return { replyToByRowKey, repliesByUserSeq, originalBySeq, runOriginalBySeq }
+}
+
+export function formatQuotePreview(raw: string): string {
+  return markdownToCleanPlainText(raw, ' · ').replace(/\s+/gu, ' ').trim()
+}
+
+export function findTaskSourceSeq(
+  task: Pick<AssistantTaskView, 'id' | 'sourceTurn'> & { prompt?: string; goal?: string },
+  chat: Pick<ChatState, 'messages' | 'backgroundTaskNotices'>,
+): number | undefined {
+  const notices = chat.backgroundTaskNotices.filter(n => n.taskId === task.id)
+  const dispatch = notices.find(n => n.kind === 'dispatched')
+  const users = chat.messages.filter(m => m.role === 'user' && m.seq !== undefined && !SYSTEM_SOURCES.has(m.sourceKind ?? '')).reverse()
+  const turn = task.sourceTurn ?? dispatch?.turn
+  if (turn != null) {
+    const exact = users.find(m => m.turn === turn)
+    if (exact) return exact.seq
+    // 旧消息没有轮号。以同轮最早的回复或派发为界，避免定位到后续插话。
+    const reply = chat.messages.find(m => m.role === 'assistant' && m.turn === turn && m.seq !== undefined)
+    const before = Math.min(reply?.seq ?? Infinity, dispatch?.seq ?? Infinity)
+    if (Number.isFinite(before)) {
+      const source = users.find(m => m.seq! < before && m.turn === undefined)
+      if (source) return source.seq
+    }
+  } else if (dispatch) {
+    const source = users.find(m => m.seq! < dispatch.seq)
+    if (source) return source.seq
+  }
+  const notice = notices.find(n => n.kind === 'result') ?? dispatch
+  if (notice) return notice.seq
+  const prefix = (task.prompt ?? task.goal)?.trim().slice(0, 40)
+  return prefix ? users.find(m => m.text.trim().startsWith(prefix))?.seq : undefined
 }

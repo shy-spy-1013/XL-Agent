@@ -19,7 +19,7 @@ type Row = CalendarEvent & Imported
 type Plan = { event: Row; sourceVersion: number; previousVersion: number | null }
 type Result = { event: CalendarEvent; ticket?: never } | { ticket: ApprovalTicketView; event?: never }
 
-const selectEvents = `SELECT e.id,source_id sourceId,remote_uid remoteUid,remote_href remoteHref,etag,title,description,location,
+const selectEvents = `SELECT e.id,e.version,source_id sourceId,remote_uid remoteUid,remote_href remoteHref,etag,title,description,location,
   start_at startAt,end_at endAt,all_day allDay,timezone,e.status,reminder_offset_min reminderOffsetMin,
   linked_schedule_id linkedScheduleId,raw_ics rawIcs,e.updated_at updatedAt FROM calendar_events e`
 
@@ -61,6 +61,13 @@ function open(path: string) {
       linked_schedule_id TEXT, raw_ics TEXT NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(source_id, remote_uid)
     ) STRICT;
     CREATE INDEX IF NOT EXISTS calendar_by_date ON calendar_events(start_at,end_at);`)
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    if (!db.prepare('PRAGMA table_info(calendar_events)').all().some(col => col.name === 'version')) {
+      db.exec('ALTER TABLE calendar_events ADD COLUMN version INTEGER NOT NULL DEFAULT 1')
+    }
+    db.exec('COMMIT')
+  } catch (error) { db.close(); throw error }
   return db
 }
 
@@ -234,8 +241,56 @@ export class AssistantCalendarService {
     return row
   }
 
+  undoCreateLocalEvent(id: string, expected: { version: number; snapshot: Record<string, unknown> }) {
+    return this.run('local', async () => {
+      this.db.exec('BEGIN IMMEDIATE')
+      try {
+        const row = this.db.prepare(selectEvents + ' WHERE e.id=?').get(id) as unknown as Row | undefined
+        if (!row || row.status !== 'confirmed') {
+          this.db.exec('COMMIT')
+          return { status: 'missing' as const }
+        }
+        const current = view(row)
+        const fields = { title: '标题', startAt: '开始时间', endAt: '结束时间', allDay: '全天',
+          location: '地点', description: '说明', reminderOffsetMin: '提前提醒（分钟）' }
+        const display = (key: string, value: unknown) => {
+          if (value == null || value === '') return '无'
+          if (typeof value === 'boolean') return value ? '是' : '否'
+          if (key === 'startAt' || key === 'endAt') return new Date(Number(value)).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })
+          return String(value)
+        }
+        const diffs = Object.entries(fields).flatMap(([key, field]) => {
+          const before = expected.snapshot[key]
+          const after = current[key as keyof CalendarEvent]
+          return before === after ? [] : [{ field, before: display(key, before), after: display(key, after) }]
+        })
+        if (current.sourceId !== 'local') diffs.push({ field: '来源', before: '本地', after: '外部日历' })
+        if (current.version !== expected.version && !diffs.length) {
+          diffs.push({ field: '版本', before: String(expected.version), after: String(current.version) })
+        }
+        if (diffs.length) {
+          this.db.exec('COMMIT')
+          return { status: 'conflict' as const, current, diffs }
+        }
+        // 先解除日程侧关联，避免删除提醒时的解绑回调二次修改。
+        const schedule = this.options.schedule
+        this.db.prepare(`UPDATE calendar_events SET status='cancelled', linked_schedule_id=NULL,
+          version=version+1, updated_at=max(updated_at+1,?) WHERE id=?`).run(schedule.now(), id)
+        const linked = current.linkedScheduleId
+        if (linked && schedule.list().some(t => t.id === linked && t.kind === 'reminder' && t.rule.repeat === 'once')) {
+          schedule.remove(linked)
+        }
+        this.db.exec('COMMIT')
+        return { status: 'undone' as const }
+      } catch (error) {
+        this.db.exec('ROLLBACK')
+        throw error
+      }
+    })
+  }
+
   unlinkSchedule(scheduleId: string): void {
-    this.db.prepare(`UPDATE calendar_events SET reminder_offset_min=NULL, linked_schedule_id=NULL,
+    this.db.prepare(`UPDATE calendar_events SET version=version+1, reminder_offset_min=NULL, linked_schedule_id=NULL,
       updated_at=max(updated_at+1, ?) WHERE linked_schedule_id=?`).run(this.options.schedule.now(), scheduleId)
   }
 
@@ -259,12 +314,14 @@ export class AssistantCalendarService {
       }
     } else if (existing) schedule.remove(existing.id)
     e.linkedScheduleId = linked
-    this.db.prepare(`INSERT OR REPLACE INTO calendar_events
+    const saved = this.db.prepare(`INSERT OR REPLACE INTO calendar_events
       (id,source_id,remote_uid,remote_href,etag,title,description,location,start_at,end_at,all_day,timezone,status,
-      reminder_offset_min,linked_schedule_id,raw_ics,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-      .run(e.id,e.sourceId,e.remoteUid,e.remoteHref,e.etag,e.title,e.description,e.location,e.startAt,e.endAt,+e.allDay,
-        e.timezone,e.status,e.reminderOffsetMin,linked,e.rawIcs,e.updatedAt)
-    return view(e)
+      reminder_offset_min,linked_schedule_id,raw_ics,updated_at,version) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
+        max(?,coalesce((SELECT updated_at+1 FROM calendar_events WHERE id=?),0)),
+        coalesce((SELECT version+1 FROM calendar_events WHERE id=?),1)) RETURNING version,updated_at`)
+      .get(e.id,e.sourceId,e.remoteUid,e.remoteHref,e.etag,e.title,e.description,e.location,e.startAt,e.endAt,+e.allDay,
+        e.timezone,e.status,e.reminderOffsetMin,linked,e.rawIcs,e.updatedAt,e.id,e.id)!
+    return view({ ...e, version: Number(saved.version), updatedAt: Number(saved.updated_at) })
   }
 
   async mutate(input: EventMutation, sessionId: string): Promise<Result> {

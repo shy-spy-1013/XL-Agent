@@ -696,7 +696,9 @@ function renderRow(
     onInterrupt?: () => Promise<boolean>
   },
 ) {
-  const replyTo = callbacks.threading?.replyToByRowKey.get(row.key)
+  const target = callbacks.threading?.replyToByRowKey.get(row.key)
+  const runText = target && callbacks.threading?.runOriginalBySeq.get(target.targetSeq)
+  const replyTo = target && runText ? { ...target, fullText: runText } : target
   if (row.kind === 'bg-task-result') {
     return (
       <AssistantTaskResultCard
@@ -837,7 +839,9 @@ function renderRow(
           })}
     />
   )
-  const explicit = message.role === 'user' ? message.replyTo : undefined
+  const quote = message.role === 'user' ? message.replyTo : undefined
+  const original = quote && callbacks.threading?.originalBySeq.get(quote.targetSeq)
+  const explicit = quote && original ? { ...quote, fullText: original } : quote
   if (explicit === undefined && replyTo === undefined && scheduleNotices === undefined && fileNotices === undefined && bgTaskDispatched === undefined) return messageRow
   return (
     <>

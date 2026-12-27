@@ -1,4 +1,5 @@
-import { historyReplaceMarker, memorySnapshot, memoryDelta, type MemorySnapshot } from './runtime-delta.ts'
+import { estimateGenerateRequestTokens } from '../../../core-services/cost-metering/src/request-tokens.ts'
+import { historyReplaceMarker, memorySnapshot, measureMemoryDelta, type MemorySnapshot } from './runtime-delta.ts'
 import { buildSkillWorkerPrompt } from './prompt.ts'
 import { createDisclosure, layerTwo } from './disclosure.ts'
 import type { AssistantCalendarService } from '@personal/assistant-calendar'
@@ -65,7 +66,7 @@ import {
   type EpisodeStatusInput,
   type UpdateEpisodeInput,
 } from './episode-store.ts'
-import { dropOldestForFallback, elideOldMaterialsCacheAware, resolveMaterialKeepRounds, steeredUserMessageIds } from './context-trim.ts'
+import { dropOldestForFallback, elideOldMaterialsCacheAware, resolveMaterialKeepRounds, redactRemovedMemoryToolReceipts, steeredUserMessageIds } from './context-trim.ts'
 import { buildAssistantSystemPrompt, buildBackgroundTaskSystemPrompt, MEMORY_UNAVAILABLE } from './prompt.ts'
 import type { AssistantBrowserService } from '@personal/assistant-browser'
 import { coarsePhaseLabel, friendlyToolProgressText, DEFAULT_BG_TASK_TIMEOUT_MS, type TaskDispatchReceipt, type WorkerResearchOptions } from '@personal/assistant-tasks/contract'
@@ -223,12 +224,6 @@ function userQueryFromEventData(data: unknown): string | null {
   return text.length > 0 ? text.slice(0, 500) : null
 }
 
-function approxRequestTokens(options: GenerateOptions): number {
-  const sysChars = typeof options.system === 'string' ? options.system.length : 0
-  const msgChars = Array.isArray(options.messages) ? JSON.stringify(options.messages).length : 0
-  return Math.max(128, Math.ceil((sysChars + msgChars) / 3))
-}
-
 export class AssistantBundleService {
   private readonly ctx: Context
   private readonly defaultFetch: typeof fetch
@@ -239,6 +234,7 @@ export class AssistantBundleService {
   readonly rewrittenRequests = new WeakSet<GenerateOptions>()
   private readonly wrapUpSessions = new Set<string>()
   private readonly materialKeepRounds: number
+  readonly nearHardLine = new Set<string>()
   private readonly contextFallbacks = new Map<string, ReadonlySet<string>>()
   // 外部确认回执可晚于工具调用，按会话标记仍在进行的对话。
   private readonly liveGuards = new Map<string, () => void>()
@@ -846,17 +842,29 @@ export class AssistantBundleService {
     }
     const unavailableDelta = '开局记忆快照不可核实，严禁按旧内容作答。' + MEMORY_UNAVAILABLE
       + '健康核对：开局完整载入声明作废，必须先用 search_memory 分批查全健康、饮食、过敏和医嘱原文，无法核实时如实说明。'
+    let rebuildPending = false
+    const refreshMemory = (pm: PersonalMemoryService, baseline: MemorySnapshot, atTurnStart: boolean) => {
+      const current = memorySnapshot(pm, latest)
+      if (current !== latest) {
+        const delta = measureMemoryDelta(baseline, current, seenNew, pm.store.activeMergedSourceIds())
+        latest = current
+        cachedMemoryDelta = delta.text
+        rebuildPending = delta.rebuild
+      }
+      if (atTurnStart && rebuildPending) {
+        frozenSystem = undefined
+        seenNew.clear()
+        cachedMemoryDelta = ''
+        rebuildPending = false
+      }
+      return current
+    }
     const buildDelta = () => {
       const parts: string[] = []
       const pm = this.getPersonalMemory()
       if (pm && frozenMemoryBaseline) {
         try {
-          const current = memorySnapshot(pm, latest)
-          notice(current.promptResult)
-          if (current !== latest) {
-            cachedMemoryDelta = memoryDelta(frozenMemoryBaseline, current, seenNew)
-            latest = current
-          }
+          notice(refreshMemory(pm, frozenMemoryBaseline, false).promptResult)
           if (cachedMemoryDelta) parts.push(cachedMemoryDelta)
         } catch {
           parts.push(unavailableDelta)
@@ -877,6 +885,7 @@ export class AssistantBundleService {
     this.requestCaches.set(sessionId, cache)
     agent.ctx.effect(() => () => {
       if (this.requestCaches.get(sessionId) === cache) this.requestCaches.delete(sessionId)
+      this.nearHardLine.delete(sessionId)
     }, 'assistant request cache cleanup')
     let workerMemory: ProgressivePromptResult | undefined
     let workerRevision = -1
@@ -939,6 +948,7 @@ export class AssistantBundleService {
           return frozenSystem
         }
         if (turnDelta !== undefined) turnDelta = ''
+        rebuildPending = false
         frozenDay = today
         seenNew.clear()
         cachedMemoryDelta = ''
@@ -1022,6 +1032,10 @@ export class AssistantBundleService {
       }
       if (event.type === 'turn/start') {
         turnDelta = undefined
+        const pm = this.getPersonalMemory()
+        if (!workerSpec && pm && frozenMemoryBaseline && frozenSystem !== undefined) {
+          try { refreshMemory(pm, frozenMemoryBaseline, true) } catch { /* 请求生成时重试并明确提示不可用。 */ }
+        }
         this.dispatchTurns.set(sessionId, { turn: event.data.turn, checked: false, attempted: false, retried: false, outcomes: [] })
         resetTurnToolLimit(true)
         // user/message 也可能先于 turn/start 到达，重置计数时保留图片和随消息附带的文件污点。
@@ -1068,8 +1082,7 @@ function wrapStandaloneGuardrailStream(
   next: () => AsyncIterable<StreamChunk>,
 ): AsyncIterable<StreamChunk> {
   const sessionId = options.sessionId === undefined ? null : String(options.sessionId)
-  const estimateIn = approxRequestTokens(options)
-  const estimateOut = typeof options.maxTokens === 'number' && options.maxTokens > 0 ? Math.trunc(options.maxTokens) : 1024
+  const { inputTokens: estimateIn, outputTokens: estimateOut } = estimateGenerateRequestTokens(options)
   return {
     [Symbol.asyncIterator]: () => {
       let iterator: AsyncIterator<StreamChunk> | undefined
@@ -1323,8 +1336,12 @@ export function apply(ctx: Context, config: AssistantBundleConfig = {}): void {
     messages = dropped.messages
     const cache = service.requestCaches.get(sid)
     const trimmed = elideOldMaterialsCacheAware(messages, service.getMaterialKeepRounds(), service.steeredMessageIdsOf(sid),
-      cache ?? { previouslyElidedKeys: new Set() })
-    messages = trimmed.messages
+      cache ?? { previouslyElidedKeys: new Set() }, !!fallback || service.nearHardLine.has(sid))
+    const pm = service.getPersonalMemory()
+    const redactedMemories = pm
+      ? redactRemovedMemoryToolReceipts(trimmed.messages, id => pm.get(id)?.status === 'active')
+      : { messages: trimmed.messages, redacted: 0 }
+    messages = redactedMemories.messages
     const state = service.dispatchTurns.get(sid)
     const research = service.researchRun(sid)
     const guidance = research?.guidance()
@@ -1349,7 +1366,7 @@ export function apply(ctx: Context, config: AssistantBundleConfig = {}): void {
     const steering = service.stepSteering.get(sid)
     service.stepSteering.delete(sid)
     if (steering) messages = withHint({ ...options, messages }, steering).messages
-    const shouldTrim = !!steering || dropped.dropped > 0 || trimmed.elided > 0 || tailAppended
+    const shouldTrim = !!steering || dropped.dropped > 0 || trimmed.elided > 0 || redactedMemories.redacted > 0 || tailAppended
     const checkDispatch = state && (state.checked || state.outcomes.length > 0)
     const hasResearch = research && (research.calls > 0 || !!guidance)
     if (!shouldClamp && !shouldStrip && !shouldTrim && !hasResearch && !checkDispatch) return next()
@@ -1425,6 +1442,7 @@ export {
   dropOldestForFallback,
   elideOldMaterials,
   elideOldMaterialsCacheAware,
+  redactRemovedMemoryToolReceipts,
   steeredUserMessageIds,
   resolveMaterialKeepRounds,
 } from './context-trim.ts'
@@ -1460,6 +1478,7 @@ export {
   neutralizeEpisodeFenceMarkers,
   episodeSourcePrompt,
   validateEpisodeCoverage,
+  missingEpisodeAnchors,
   type EpisodeTurn,
   parseAndValidateEpisodeCompactionOutput,
   previewMergedEpisodes,

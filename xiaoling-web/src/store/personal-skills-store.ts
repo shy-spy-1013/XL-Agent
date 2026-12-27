@@ -4,7 +4,7 @@ import type { PersonalSkillInput, PersonalSkillView, PersonalSkillRunView, Skill
 import type { AssistantScheduleRule } from '@personal/assistant-schedule/contract'
 
 type Snapshot = { skills: PersonalSkillView[]; templates: PersonalSkillInput[]; recentRuns: PersonalSkillRunView[]; mailAvailable: boolean }
-type Undo = { write: SkillRecordedWrite; recentRuns: PersonalSkillRunView[] }
+type Undo = { status: 'undone' | 'conflict' | 'missing'; conflict?: SkillRecordedWrite['undoConflict']; write: SkillRecordedWrite; recentRuns: PersonalSkillRunView[] }
 export const triggerNames = { manual: '对话按需', schedule: '定时自动跑', mail: '新邮件触发' }
 export const capabilityNames: Record<string,string> = {
   daily: '待办与记账', clippings: '剪藏', schedule: '定时任务', watches: '事件追踪',
@@ -39,6 +39,7 @@ type State = {
   data?: Snapshot
   error?: SkillFailure
   // 邮件凭据可能比通用历史保存更久，撤销回执也要按写入编号合并。
+  receipts: Record<string, SkillRecordedWrite>
   undone: ReadonlySet<string>
   runs: PersonalSkillRunView[]
   loading: boolean
@@ -47,7 +48,7 @@ type State = {
 let pending: Promise<void> | undefined
 let revision = 0
 export const useSkills = create<State>(set => ({
-  loading: false, runs: [], undone: new Set(),
+  loading: false, runs: [], receipts: {}, undone: new Set(),
   refresh() {
     if (pending) return pending
     const version = revision
@@ -80,10 +81,11 @@ export const skillsApi = {
   run: (id: string) => mutate<PersonalSkillRunView>('RunNow',{ id }),
   async undo(writeId: string) {
     try {
-      const { recentRuns, write } = await call<Undo>('UndoWrite',{ writeId })
+      const { status, conflict, recentRuns, write } = await call<Undo>('UndoWrite',{ writeId })
       revision++
       useSkills.setState(state => ({
-        runs: recentRuns, undone: write?.undone ? new Set(state.undone).add(write.writeId) : state.undone,
+        receipts: { ...state.receipts, [writeId]: { ...write, undoState: status, undoConflict: conflict ?? write.undoConflict } },
+        runs: recentRuns, undone: status === 'undone' && write.undone ? new Set(state.undone).add(write.writeId) : state.undone,
       }))
     } finally {
       // 另一个设备可能已经撤销，失败也要重新核对。

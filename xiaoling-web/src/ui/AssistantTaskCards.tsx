@@ -441,7 +441,7 @@ export function AssistantTaskResultCard(props: ReplyCardProps & {
 }
 
 /** 阶段 1a：全站复用的后台任务详情弹窗。 */
-export function AssistantTaskDetailModal(props: { onOpenSession: (sessionId: string) => void }) {
+export function AssistantTaskDetailModal(props: { onOpenSession: (sessionId: string, task: AssistantTaskView) => void }) {
   const detailTaskId = useAssistantTasksStore((state) => state.detailTaskId)
   const task: AssistantTaskView | undefined = useAssistantTasksStore((state) =>
     detailTaskId === null ? undefined : state.items.find((item) => item.id === detailTaskId),
@@ -609,7 +609,7 @@ export function AssistantTaskDetailModal(props: { onOpenSession: (sessionId: str
             data-testid="bg-task-detail-go-chat"
             onClick={() => {
               store.closeDetail()
-              props.onOpenSession(task.sourceSessionId)
+              props.onOpenSession(task.sourceSessionId, task)
             }}
             className={`${BTN_SM} a-surface a-border a-text a-hover border`}
           >

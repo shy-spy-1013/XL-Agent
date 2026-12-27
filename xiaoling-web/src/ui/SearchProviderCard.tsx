@@ -282,6 +282,7 @@ export function SearchProviderCard(props: { audience?: 'workbench' | 'assistant'
           </p>
           <input
             data-testid="search-provider-deepseek-key"
+            aria-label="DeepSeek 搜索密钥"
             type="password"
             autoComplete="new-password"
             value={deepseekKey}
@@ -303,6 +304,7 @@ export function SearchProviderCard(props: { audience?: 'workbench' | 'assistant'
           </p>
           <input
             data-testid="search-provider-bocha-key"
+            aria-label="博查 搜索密钥"
             type="password"
             autoComplete="new-password"
             value={bochaKey}
@@ -324,6 +326,7 @@ export function SearchProviderCard(props: { audience?: 'workbench' | 'assistant'
           </p>
           <input
             data-testid="search-provider-tavily-key"
+            aria-label="Tavily 搜索密钥"
             type="password"
             autoComplete="new-password"
             value={tavilyKey}

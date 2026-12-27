@@ -12,6 +12,7 @@ import { formatSettled, type MemoryNoticeView, type MessageView, type MessageRol
 import { splitMarkdownBlocks } from '../store/markdown.ts'
 import { usePersonalMemoryStore } from '../store/personal-memory-store.ts'
 import { BlockView } from './BlockView.tsx'
+import { isMarkdownTable, markdownToCleanPlainText } from './clipboard.ts'
 import { CopyButton } from './CopyButton.tsx'
 import { ReplyCostBadge } from './ReplyCostBadge.tsx'
 import { BubbleFileCards } from './FileAttachmentCards.tsx'
@@ -26,7 +27,7 @@ export function openErrorSettings(onOpenSettings?: () => void): void {
   onOpenSettings?.()
 }
 
-function ChatImage({ src }: { src: string }) {
+function ChatImage({ src, single }: { src: string; single: boolean }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [failed, setFailed] = useState(false)
   const [open, setOpen] = useState(false)
@@ -36,7 +37,9 @@ function ChatImage({ src }: { src: string }) {
       <button type="button" aria-label="查看大图" className="min-w-0 overflow-hidden rounded-xl"
         onClick={() => { setOpen(true); dialog.current?.showModal() }}>
         <img data-testid="chat-image-thumbnail" loading="lazy" src={src} alt="聊天图片"
-          className="aspect-square w-full object-cover" onError={() => setFailed(true)} />
+          className={single ? 'max-h-64 max-w-[280px] w-auto object-contain rounded-xl bg-black/[0.04] mx-auto'
+            : 'aspect-[4/3] w-full object-contain rounded-xl bg-black/[0.04]'}
+          style={single ? { maxWidth: 'min(100%, 280px)' } : undefined} onError={() => setFailed(true)} />
       </button>
       <dialog ref={dialog} aria-label="图片预览" data-testid="chat-image-preview"
         className="fixed inset-0 m-auto max-h-[90dvh] max-w-[94vw] overflow-hidden rounded-xl bg-transparent p-0 backdrop:bg-black/75"
@@ -243,6 +246,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
       <CopyButton
         text={text}
         testId="copy-message"
+        rich
         label="复制"
         copiedLabel="已复制"
         title="复制这条消息的文本"
@@ -252,6 +256,11 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
             : 'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-normal text-zinc-400 transition-colors hover:bg-zinc-200/60 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200'
         }
       />
+      {isAssistantPlain && blocks?.some(isMarkdownTable) && (
+        <CopyButton text={markdownToCleanPlainText(text)} testId="copy-message-plain"
+          label="复制纯文本" title="复制纯文本"
+          className="inline-flex min-h-10 items-center gap-1 rounded-lg px-2.5 text-xs a-text-3 a-hover" />
+      )}
       {isAssistantPlain ? quoteButton : null}
       {role === 'assistant' && status === 'settled' && props.showReplyCost !== false && props.replyCost !== undefined ? (
         <ReplyCostBadge
@@ -326,10 +335,10 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
           </div>
         )}
         {images?.length && props.sessionId ? (
-          <div className="grid max-w-full gap-1.5" style={{ width: images.length === 1 ? 164 : 288, gridTemplateColumns: 'repeat(' + Math.min(images.length, 3) + ', minmax(0, 1fr))' }}>
+          <div className="grid max-w-full gap-1.5" style={{ width: images.length === 1 ? 280 : 288, gridTemplateColumns: 'repeat(' + Math.min(images.length, 3) + ', minmax(0, 1fr))' }}>
             {images.map(({ attachmentId }, index) => {
               const src = '/api/session-image?sessionId=' + encodeURIComponent(props.sessionId!) + '&attachmentId=' + encodeURIComponent(attachmentId)
-              return <ChatImage key={src + index} src={src} />
+              return <ChatImage single={images.length === 1} key={src + index} src={src} />
             })}
           </div>
         ) : null}

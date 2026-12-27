@@ -1,5 +1,5 @@
 import type { PersonalMemoryItemView } from '@personal/event-bus/board-contract'
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   PERSONAL_MEMORY_CATEGORY_LABELS,
   PERSONAL_MEMORY_CATEGORY_OPTIONS,
@@ -85,6 +85,10 @@ function Memories(props: PanelProps) {
   const items = usePersonalMemoryStore((state) => state.items)
   const pinnedCount = usePersonalMemoryStore((state) => state.pinnedCount)
   const pinnedLimit = usePersonalMemoryStore((state) => state.pinnedLimit)
+  const pinnedFullCount = usePersonalMemoryStore((state) => state.pinnedFullCount)
+  const pinnedIndexCount = usePersonalMemoryStore((state) => state.pinnedIndexCount)
+  const pinnedOmittedCount = usePersonalMemoryStore((state) => state.pinnedOmittedCount)
+  const coreCharBudget = usePersonalMemoryStore((state) => state.coreCharBudget)
   const autoExtractEnabled = usePersonalMemoryStore((state) => state.autoExtractEnabled)
   const loading = usePersonalMemoryStore((state) => state.loading)
   const error = usePersonalMemoryStore((state) => state.error)
@@ -108,6 +112,7 @@ function Memories(props: PanelProps) {
   const clearNotice = usePersonalMemoryStore((state) => state.clearNotice)
   const setExportPreview = usePersonalMemoryStore((state) => state.setExportPreview)
 
+  const [purgeTarget, setPurgeTarget] = useState<PersonalMemoryItemView | null>(null)
   const [saving, setSaving] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
@@ -174,8 +179,8 @@ function Memories(props: PanelProps) {
             )}
             <p className={`mt-1 min-w-0 [overflow-wrap:anywhere] leading-relaxed ${assistant ? 'text-sm a-text-2' : 'mt-0.5 text-[11px] text-zinc-500'}`}>
               {assistant
-                ? '常驻记忆每次对话都会带上，其余在聊到相关话题时自然想起。'
-                : '你让它记住的事会立即生效：常驻记忆每次对话都会带上，其他的聊到相关话题会自动想起。'}
+                ? '对话开始时会优先带上常驻记忆，其余在聊到相关话题时自然想起。'
+                : '你让它记住的事会立即生效：对话开始时会优先带上常驻记忆，其他的聊到相关话题会自动想起。'}
             </p>
           </div>
           <div className="flex min-w-0 flex-wrap items-center gap-2 sm:shrink-0">
@@ -203,6 +208,7 @@ function Memories(props: PanelProps) {
               ) : null}
               <input
                 data-testid="personal-memory-search"
+                aria-label="搜索记住的事"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder="搜索记住的事（例如：周报、腾讯云）"
@@ -264,7 +270,7 @@ function Memories(props: PanelProps) {
         </div>
       </div>
 
-      {notice === null ? null : (
+      {notice === null || purgeTarget !== null ? null : (
         <div
           data-testid="personal-memory-toast"
           data-kind={notice.kind}
@@ -316,7 +322,7 @@ function Memories(props: PanelProps) {
         ) : (
           <div className="flex min-w-0 flex-col gap-5">
             <section>
-              <div className="mb-2 flex min-w-0 items-center gap-2">
+              <div className="mb-2 flex min-w-0 flex-wrap items-center gap-2">
                 <h2 className={`inline-flex items-center gap-1.5 text-sm font-semibold ${assistant ? 'a-text' : 'text-zinc-800'}`}>
                   <span className={assistant ? 'a-text-2' : 'text-amber-600'} aria-hidden="true">{shellIcon('pin', 'h-4 w-4')}</span>
                   常驻记忆
@@ -324,7 +330,19 @@ function Memories(props: PanelProps) {
                 <span data-testid="personal-memory-pinned-count" className={assistant ? 'a-surface-2 a-text-2 rounded-full px-2 py-0.5 text-[11px] font-medium' : 'rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-medium text-amber-900'}>
                   {pinnedCount}/{pinnedLimit}
                 </span>
-                <span className={`min-w-0 flex-1 [overflow-wrap:anywhere] text-[11px] ${assistant ? 'a-text-3' : 'text-zinc-400'}`}>每次对话都会带上</span>
+                {pinnedIndexCount > 0 || pinnedOmittedCount > 0 ? (
+                  <span
+                    data-testid="personal-memory-carry-summary"
+                    title={`受开场记忆字数预算（${coreCharBudget ?? 2400} 字）限制，超出部分先带标题索引或按需查原文，健康安全项优先。`}
+                    className={`min-w-0 rounded-xl px-2 py-1 text-[11px] [overflow-wrap:anywhere] sm:ml-auto ${assistant ? 'a-surface-2 a-text-2' : 'bg-zinc-100 text-zinc-600'}`}
+                  >
+                    全文直带 {pinnedFullCount ?? 0} 条
+                    {pinnedIndexCount > 0 && ` · 仅索引 ${pinnedIndexCount} 条`}
+                    {pinnedOmittedCount > 0 && ` · 需按需查 ${pinnedOmittedCount} 条`}
+                  </span>
+                ) : (
+                  <span className={`text-[11px] ${assistant ? 'a-text-3' : 'text-zinc-400'}`}>对话开始时优先带上</span>
+                )}
               </div>
               {pendingPins.length > 0 ? (
                 <div data-testid="personal-memory-pin-full-banner" role="status" className={assistant ? 'a-warn mb-3 min-w-0 rounded-2xl px-4 py-3 text-[13px] leading-relaxed' : 'mb-3 min-w-0 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-[12px] leading-relaxed text-amber-950'}>
@@ -351,7 +369,7 @@ function Memories(props: PanelProps) {
               ) : (
                 <div data-testid="personal-memory-pinned-grid" className="grid min-w-0 grid-cols-1 gap-2.5 sm:grid-cols-2">
                   {pinnedItems.map((item) => (
-                    <MemoryCard key={item.id} item={item} busy={busy} assistant={assistant} onEdit={() => openEditor(item)} onDelete={() => void archive(item.id)} onTogglePin={() => void togglePinned(item)} onUndoMerge={() => void undoMerge(item.id)} />
+                    <MemoryCard key={item.id} item={item} busy={busy} assistant={assistant} onEdit={() => openEditor(item)} onDelete={() => void archive(item.id)} onPurge={setPurgeTarget} onTogglePin={() => void togglePinned(item)} onUndoMerge={() => void undoMerge(item.id)} />
                   ))}
                 </div>
               )}
@@ -375,7 +393,7 @@ function Memories(props: PanelProps) {
                 <ul data-testid="personal-memory-list" className="flex min-w-0 flex-col gap-2">
                   {normalItems.map((item) => (
                     <li key={item.id}>
-                      <MemoryCard item={item} busy={busy} assistant={assistant} onEdit={() => openEditor(item)} onDelete={() => void archive(item.id)} onTogglePin={() => void togglePinned(item)} onUndoMerge={() => void undoMerge(item.id)} compact />
+                      <MemoryCard item={item} busy={busy} assistant={assistant} onEdit={() => openEditor(item)} onDelete={() => void archive(item.id)} onPurge={setPurgeTarget} onTogglePin={() => void togglePinned(item)} onUndoMerge={() => void undoMerge(item.id)} compact />
                     </li>
                   ))}
                 </ul>
@@ -397,7 +415,7 @@ function Memories(props: PanelProps) {
                     <ul data-testid="personal-memory-expired-list" className="mt-2 flex min-w-0 flex-col gap-2">
                       {expiredItems.map((item) => (
                         <li key={item.id}>
-                          <MemoryCard item={item} busy={busy} assistant={assistant} onEdit={() => openEditor(item)} onDelete={() => void archive(item.id)} onTogglePin={() => void togglePinned(item)} onUndoMerge={() => void undoMerge(item.id)} compact />
+                          <MemoryCard item={item} busy={busy} assistant={assistant} onEdit={() => openEditor(item)} onDelete={() => void archive(item.id)} onPurge={setPurgeTarget} onTogglePin={() => void togglePinned(item)} onUndoMerge={() => void undoMerge(item.id)} compact />
                         </li>
                       ))}
                     </ul>
@@ -423,6 +441,10 @@ function Memories(props: PanelProps) {
           </div>
         )}
       </div>
+
+      {purgeTarget !== null && (
+        <PurgeDialog item={purgeTarget} assistant={assistant} onClose={() => setPurgeTarget(null)} />
+      )}
 
       {editor === null ? null : (
         <div
@@ -495,7 +517,7 @@ function Memories(props: PanelProps) {
                 onChange={(event) => usePersonalMemoryStore.setState((state) => state.editor === null ? state : { editor: { ...state.editor, pinned: event.target.checked } })}
                 className={assistant ? 'h-3.5 w-3.5 accent-current' : 'h-3.5 w-3.5 accent-amber-600'}
               />
-              设为常驻记忆（每次对话都带上，最多 {pinnedLimit} 条）
+              设为常驻记忆（对话开始时优先带上，最多 {pinnedLimit} 条）
             </label>
             <div className={`mt-2.5 min-w-0 text-xs ${assistant ? 'a-text-2' : 'text-zinc-600'}`}>
               有效期（只有短期近况才需要填；长期的事留空）
@@ -600,7 +622,7 @@ function Memories(props: PanelProps) {
 const PIN_REASON_LABELS = { user: '你设的', frequent: '常聊到', critical: '很重要' } as const
 const PIN_REASON_HINTS = {
   user: '你手动设为常驻。',
-  frequent: '在 3 个以上的对话里用到过，所以自动常驻。取消后不会再自动常驻回来。',
+  frequent: '在 3 个不同自然日或 3 个以上对话里用到过，所以自动常驻。取消后不会再自动常驻回来。',
   critical: '晓灵判断：忘了这条可能给你带来伤害、损失或明显麻烦，所以一记下就常驻。取消后不会再自动常驻回来。',
 } as const
 
@@ -612,6 +634,74 @@ function revealMemory(id: string): void {
   window.setTimeout(() => element.classList.remove('ring-2', 'ring-amber-400'), 1_800)
 }
 
+function PurgeDialog({ item, assistant, onClose }: {
+  item: PersonalMemoryItemView
+  assistant: boolean
+  onClose: () => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const purge = usePersonalMemoryStore((state) => state.purge)
+  const purging = usePersonalMemoryStore((state) => state.busy === `purge:${item.id}`)
+  const [failed, setFailed] = useState(false)
+
+  useLayoutEffect(() => {
+    const node = dialog.current!
+    node.showModal()
+    return () => node.close()
+  }, [])
+
+  async function confirmPurge() {
+    if (purging) return
+    setFailed(false)
+    if (await purge(item.id)) {
+      onClose()
+      return
+    }
+    // 失败只在弹窗内提示，避免底层提示条显示原始错误。
+    usePersonalMemoryStore.getState().clearNotice()
+    setFailed(true)
+  }
+
+  return (
+    <dialog
+      ref={dialog}
+      data-testid="personal-memory-purge-dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="memory-purge-title"
+      aria-describedby="memory-purge-description"
+      onCancel={(event) => {
+        event.preventDefault()
+        if (!purging) onClose()
+      }}
+      className={`mx-auto mt-auto mb-0 max-h-[92dvh] w-full max-w-full overflow-y-auto rounded-t-2xl shadow-xl sm:my-auto sm:max-w-lg sm:rounded-2xl ${assistant ? 'a-card a-text p-5' : 'bg-white p-4 text-zinc-900 backdrop:bg-zinc-950/40'}`}
+    >
+      <h2 id="memory-purge-title" className="text-base font-semibold">彻底清除这条记忆？</h2>
+      <p className={`mt-3 max-h-[32dvh] overflow-y-auto rounded-xl px-3 py-2 text-sm leading-relaxed [overflow-wrap:anywhere] ${assistant ? 'a-surface-2' : 'bg-zinc-50'}`}>
+        {displayText(item.content)}
+      </p>
+      <p id="memory-purge-description" className={`mt-3 text-sm leading-relaxed ${assistant ? 'a-text-2' : 'text-zinc-600'}`}>
+        彻底清除会从当前记忆库永久删掉这条记录与索引，无法撤销；下一轮起不再发给模型，但不会改动已有的聊天原话记录或历史备份快照。
+      </p>
+      {failed && (
+        <p role="alert" className={`mt-3 rounded-xl px-3 py-2 text-xs ${assistant ? 'a-err-banner' : 'bg-rose-50 text-rose-900'}`}>
+          彻底清除未成功，请稍后重试。
+        </p>
+      )}
+      <div className="mt-4 flex flex-wrap justify-end gap-2">
+        <button type="button" data-testid="personal-memory-purge-cancel" disabled={purging} onClick={onClose}
+          className={`min-h-10 rounded-xl border px-4 text-xs font-medium disabled:opacity-50 ${assistant ? 'a-border a-text-2 a-hover' : 'border-zinc-200 text-zinc-600 hover:bg-zinc-50'}`}>
+          取消
+        </button>
+        <button type="button" data-testid="personal-memory-purge-confirm" disabled={purging} onClick={() => void confirmPurge()}
+          className="min-h-10 rounded-xl bg-rose-700 px-4 text-xs font-medium text-white hover:bg-rose-800 disabled:opacity-50">
+          {purging ? '清除中…' : '确认彻底清除'}
+        </button>
+      </div>
+    </dialog>
+  )
+}
+
 function MemoryCard(props: {
   item: PersonalMemoryItemView
   busy: string | null
@@ -619,6 +709,7 @@ function MemoryCard(props: {
   assistant?: boolean
   onEdit: () => void
   onDelete: () => void
+  onPurge: (item: PersonalMemoryItemView) => void
   onTogglePin: () => void
   onUndoMerge: () => void
 }) {
@@ -651,6 +742,18 @@ function MemoryCard(props: {
             常驻 · {PIN_REASON_LABELS[item.pinnedReason ?? 'user']}
           </span>
         ) : null}
+        {item.pinned && (item.carryMode === 'index' || item.carryMode === 'omitted') && (
+          <span
+            data-testid="personal-memory-carry-mode"
+            data-carry-mode={item.carryMode}
+            title={item.carryMode === 'index'
+              ? '受开场字数预算限制，仅先带标题索引，需要时按编号查原文'
+              : '受开场字数预算限制，需要时按关键词或编号查原文'}
+            className={`rounded-full px-2 py-0.5 font-medium ${assistant ? 'a-surface-2 a-text-2' : 'bg-white text-zinc-600'}`}
+          >
+            {item.carryMode === 'index' ? '仅索引' : '按需查原文'}
+          </span>
+        )}
         {timeTagText(item) === null ? null : (
           <span
             data-testid="personal-memory-time-tag"
@@ -703,11 +806,21 @@ function MemoryCard(props: {
         <button
           type="button"
           data-testid="personal-memory-delete"
+          title="移出记忆（可撤销）；下一轮起不再发给模型"
           disabled={props.busy !== null}
           onClick={props.onDelete}
           className={assistant ? 'a-text-3 a-hover min-h-10 rounded-xl px-3 text-xs font-medium disabled:opacity-40' : 'rounded-md border border-rose-200 bg-white px-2 py-0.5 text-[10px] font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-40'}
         >
-          删除
+          移出记忆
+        </button>
+        <button
+          type="button"
+          data-testid="personal-memory-purge"
+          disabled={props.busy !== null}
+          onClick={() => props.onPurge(item)}
+          className={`min-h-10 rounded-xl px-2 font-medium disabled:opacity-40 ${assistant ? 'a-text-3 a-hover text-xs' : 'text-[10px] text-zinc-500 hover:bg-rose-50 hover:text-rose-700'}`}
+        >
+          彻底清除
         </button>
       </div>
     </div>

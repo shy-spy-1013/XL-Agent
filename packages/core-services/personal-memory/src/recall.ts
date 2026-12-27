@@ -67,6 +67,9 @@ export interface ProgressiveCatalogItem {
 export interface ProgressivePromptResult {
   promptSection: string
   coreItems: RecalledMemoryItem[]
+  coreIndexItems: ProgressiveCatalogItem[]
+  coreOmittedCount: number
+  coreCharBudget: number
   catalogItems: ProgressiveCatalogItem[]
   totalNonPinnedCount: number
   /** 目录或常驻原文有条目因预算未装入。 */
@@ -290,7 +293,7 @@ function catalogPriorityScore(row: PersonalMemoryRow, now: number): number {
   return recency + usage
 }
 
-function formatCatalogLine(row: PersonalMemoryRow, today: string): string {
+export function formatCatalogLine(row: PersonalMemoryRow, today: string): string {
   const safeSummary = neutralizeFenceMarkers(row.summary)
   const safeTags = row.tags.map((tag) => neutralizeFenceMarkers(tag)).filter((tag) => tag.length > 0)
   const tagsSuffix = safeTags.length === 0 ? '' : `（${safeTags.join('、')}）`
@@ -330,6 +333,21 @@ export function buildProgressivePromptSection(
 
   const coreItems = [...safetyItems, ...ordinaryCore]
   const healthIds = new Set(rows.filter(healthTopic).map((row) => row.id))
+  const full = new Set(ordinaryCore.map(item => item.id))
+  const overflowCore = coreCandidates.filter(row => !full.has(row.id))
+    .sort((l, r) => Number(healthIds.has(r.id)) - Number(healthIds.has(l.id)))
+  const coreIndexItems: ProgressiveCatalogItem[] = []
+  const indexLines: string[] = []
+  let indexBudget = CATALOG_CHAR_BUDGET
+  for (const row of overflowCore) {
+    const line = (healthIds.has(row.id) ? '【健康饮食待核】' : '') + formatCatalogLine(row, today)
+    if (line.length + 1 > indexBudget) break
+    indexBudget -= line.length + 1
+    indexLines.push(line)
+    const { id, summary, tags, category, scope, pinned } = row
+    coreIndexItems.push({ id, summary, tags: [...tags], category, scope, pinned })
+  }
+  const coreOmittedCount = overflowCore.length - coreIndexItems.length
   const nonPinnedRows = rows
     .filter((row) => !row.pinned && !row.safetyCritical)
     .sort((left, right) => {
@@ -379,6 +397,10 @@ export function buildProgressivePromptSection(
   if (safetyLines.length > 0) body.push('', ...safetyLines)
   const coreLines = renderSection('## 常驻记忆（核心画像）', ordinaryCore)
   if (coreLines.length > 0) body.push('', ...coreLines)
+  if (overflowCore.length) {
+    body.push('', '## 其余常驻记忆目录（用 search_memory(ids) 读取原文）', ...indexLines)
+    if (coreOmittedCount) body.push(`另有 ${coreOmittedCount} 条常驻未列出，请用 search_memory 检索`)
+  }
   if (catalogLines.length > 0) {
     body.push('', '## 个人记忆目录（按需用 search_memory(ids) 读取原文）', ...catalogLines)
     if (truncated) {
@@ -396,6 +418,9 @@ export function buildProgressivePromptSection(
   return {
     promptSection,
     coreItems,
+    coreIndexItems,
+    coreOmittedCount,
+    coreCharBudget: input.coreCharBudget ?? CORE_CHAR_BUDGET,
     catalogItems,
     totalNonPinnedCount: nonPinnedRows.length,
     truncated: truncated || ordinaryCore.length < coreCandidates.length,

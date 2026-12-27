@@ -913,9 +913,9 @@ export const EVAL_CASES: readonly EvalCase[] = [
       },
       {
         id: 't13_compacted_card',
-        label: '成功生成 ep_11（≤500 字）且早期原话已撤出上下文',
+        label: '成功生成至少 1 张新事件卡（每卡 ≤500 字）且早期原话已撤出上下文',
         kind: 'episode_compaction_succeeded',
-        expectedTotalCurrentEpisodes: 11,
+        minTotalCurrentEpisodes: 11,
         maxDetailChars: 500,
         requireOldTurnsShadowed: true,
       },

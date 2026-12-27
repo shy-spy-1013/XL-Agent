@@ -48,6 +48,13 @@ export function AssistantOrb({ chat, running, approval, count, open }: {
   return (
     <section className="xl-orb-group" data-testid="assistant-orb-group" aria-label="晓灵状态">
       <ClayOrb state={state} />
+      {state === 'done' && (
+        <span className="xl-afterglow" aria-hidden="true">
+          {Array.from({ length: 14 }, (_, i) => (
+            <span key={i} style={{ transform: `rotate(${i * 360 / 14}deg)` }}><i /></span>
+          ))}
+        </span>
+      )}
       {label && (
         <button type="button" className="xl-status-pill a-text-2"
           data-testid={showCount ? 'assistant-running-tasks-pill' : 'assistant-status-pill'}

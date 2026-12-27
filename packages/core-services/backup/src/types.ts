@@ -259,6 +259,7 @@ export interface RestoreSchemaCheck {
 }
 
 export interface RestoreResult {
+  memory_restore_note?: string
   snapshot_id: string
   to: string
   files: number

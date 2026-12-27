@@ -21,6 +21,7 @@ export type EventInput = {
   allDay?: boolean; timezone?: string; reminderOffsetMin?: number | null; sourceId?: string
 }
 export type CalendarEvent = Required<EventInput> & {
+  version?: number
   id: string; status: 'confirmed' | 'cancelled'; linkedScheduleId: string | null; updatedAt: number
 }
 export type EventFilter = { from?: number; to?: number; query?: string; sourceId?: string; includeCancelled?: boolean }

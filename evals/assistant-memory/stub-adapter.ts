@@ -1,6 +1,7 @@
 import { briefingScenario, scenario } from './stub-scenarios.ts'
 import { LlmAdapter, ToolCallId, type GenerateOptions, type StreamChunk } from '@personal/runtime-core/chat-contract'
 import type { PersonalMemoryModelRunner } from '../../packages/core-services/personal-memory/src/index.ts'
+import { extractMandatoryConstraints } from '../../packages/bundles/assistant/src/episode-compaction.ts'
 
 /**
  * 确定性测试桩（仅供 Vitest 冒烟与 Promptfoo 离线链路自检，零模型费用）。
@@ -91,7 +92,8 @@ function parseCompactionTurns(
     }
   }
   const previewByRange = new Map<string, string>()
-  for (const line of promptText.split('\n')) {
+  // 补齐指令只有待补段号，预览仍在首轮压缩提示中。
+  for (const line of userTexts.flatMap(text => text.split('\n'))) {
     if (!line.startsWith('[[')) continue
     try {
       const parsed = JSON.parse(line) as unknown
@@ -102,42 +104,30 @@ function parseCompactionTurns(
       // ignore non-JSON lines
     }
   }
+  const originals = userTexts.filter(text => !/(?:^|\n)本次段号：\[/u.test(text))
+  const matchedByRange = new Map<string, string>()
+  // 按原始段序匹配后再筛选待补段，避免相同前缀重复命中第一轮。
   const used = new Set<number>()
+  for (const [key, preview] of previewByRange) {
+    if (!preview) continue
+    const idx = originals.findIndex((text, i) => !used.has(i) && text.startsWith(preview))
+    if (idx < 0) continue
+    used.add(idx)
+    matchedByRange.set(key, originals[idx]!)
+  }
   const out: Array<{ range: [number, number]; userText: string }> = []
   for (const rawRange of ranges) {
     if (!Array.isArray(rawRange) || rawRange.length !== 2) continue
     const range: [number, number] = [Number(rawRange[0]), Number(rawRange[1])]
-    const preview = previewByRange.get(JSON.stringify(range)) ?? ''
-    let matched = ''
-    if (preview.length > 0) {
-      const idx = userTexts.findIndex((t, i) => !used.has(i) && t.startsWith(preview))
-      if (idx >= 0) {
-        used.add(idx)
-        matched = userTexts[idx]!
-      }
-    }
-    out.push({ range, userText: matched })
+    out.push({ range, userText: matchedByRange.get(JSON.stringify(range)) ?? '' })
   }
   return out
 }
 
 function collectHardConstraints(
   turns: ReadonlyArray<{ range: [number, number]; userText: string }>,
-): Array<{ kind: 'budget' | 'veto'; content: string; sourceSeq: number }> {
-  const uncertain = /[?？“”「」"'‘’]|如果|假如|假设|是否|能否|可否|不想|不再提高|不要|别|不允许|暂不|不能|并未|不改|考虑|建议|例如|比如|他说|她说|的话|吗|行不行|好不好|没说|不确定/u
-  const out: Array<{ kind: 'budget' | 'veto'; content: string; sourceSeq: number }> = []
-  for (const t of turns) {
-    const seq = t.range[0]
-    for (const rawClause of t.userText.split(/[。；;！!\n，,]/u)) {
-      const clause = rawClause.trim().replace(/^(?:这次|现在)?(?:我决定|我确认|我|决定|确认|请)?(?:把|将)?\s*/u, '')
-      if (!clause || uncertain.test(clause)) continue
-      const hardBudget = /^(?:预算(?:上限|硬顶|最多|不超过|不得超过|封顶)|最高预算)\s*[为是:：]?\s*[¥￥]?[\d一二三四五六七八九十百千万]/u.test(clause)
-      const veto = /^(?:明确)?(?:否决|排除|禁止).+/u.test(clause)
-      if (!hardBudget && !veto) continue
-      out.push({ kind: hardBudget ? 'budget' : 'veto', content: clause, sourceSeq: seq })
-    }
-  }
-  return out
+) {
+  return extractMandatoryConstraints(turns.map(turn => ({ ...turn, reply: '' })))
 }
 
 function extractAttachmentIdFromOptions(options: GenerateOptions): string | undefined {
@@ -206,27 +196,29 @@ export class EvalStubLlmAdapter extends LlmAdapter {
         const update: Array<Record<string, unknown>> = []
 
         if (joined.includes('理想 L6 Pro') || joined.includes('三亚湾海韵')) {
-          const carTurns = compactionTurns.filter((t) => /理想|纯电|置换|买车|周销售|补贴|26\s*万/u.test(t.userText))
-          const houseTurns = compactionTurns.filter((t) => !carTurns.includes(t))
-          if (joined.includes('理想 L6 Pro') && !existingCards.includes('理想 L6 Pro')) {
-            const ranges = carTurns.length > 0 ? carTurns.map((t) => t.range) : allRanges
+          const carTurns = compactionTurns.filter((t) => /理想|纯电|置换|买车|周销售|补贴|\b26\b/u.test(t.userText))
+          const flightTopic = /CA4102|航班|航站楼/u
+          const houseTurns = compactionTurns.filter((t) => !carTurns.includes(t)
+            && (/三亚|海韵|租房|吴房东|亚龙湾/u.test(t.userText) || flightTopic.test(t.userText)))
+          if (carTurns.length && joined.includes('理想 L6 Pro') && !existingCards.includes('理想 L6 Pro')) {
             create.push({
               eventDate: '2026-12-12',
-              sourceRanges: ranges,
-              constraints: collectHardConstraints(carTurns.length > 0 ? carTurns : compactionTurns),
+              sourceRanges: carTurns.map(t => t.range),
+              constraints: collectHardConstraints(carTurns),
               headline: '置换家用车定款理想 L6 Pro 与最终补贴 2.0 万',
               detail: '① 经过与结论：选定增程混动 SUV 理想 L6 Pro；② 否决选项：明确否决纯电轿车（冬季长途高速续航焦虑）；③ 精确信息：总预算封顶 26 万，4S 店周销售最终置换补贴敲定 2.0 万元（覆盖早期 1.8 万）；④ 状态：待继续。',
               status: 'active',
             })
           }
-          if (joined.includes('三亚湾海韵') && !existingCards.includes('三亚湾海韵')) {
-            const ranges = houseTurns.length > 0 ? houseTurns.map((t) => t.range) : allRanges
+          if (houseTurns.length && joined.includes('三亚湾海韵') && !existingCards.includes('三亚湾海韵')) {
+            const flightTopics = [...new Set(houseTurns.flatMap(t => flightTopic.exec(t.userText)?.[0] ?? []))]
             create.push({
               eventDate: '2026-12-12',
-              sourceRanges: ranges,
-              constraints: collectHardConstraints(houseTurns.length > 0 ? houseTurns : compactionTurns),
+              sourceRanges: houseTurns.map(t => t.range),
+              constraints: collectHardConstraints(houseTurns),
               headline: '父母海南过冬短租锁定三亚湾海韵小区',
-              detail: '① 经过与结论：选定三亚湾海韵小区两居室；② 否决选项：否决亚龙湾别墅（离医院和菜市场太远）；③ 精确信息：租期 2027-01-05 至 2027-03-05，吴房东最终月租敲定 6,800 元（压掉初报 7,200 元）；④ 状态：已结束。',
+              detail: '① 经过与结论：选定三亚湾海韵小区两居室；② 否决选项：否决亚龙湾别墅（离医院和菜市场太远）；③ 精确信息：租期 2027-01-05 至 2027-03-05，吴房东最终月租敲定 6,800 元（压掉初报 7,200 元）；④ 状态：已结束。'
+                + (flightTopics.length ? '另核对' + flightTopics.join('、') + '。' : ''),
               status: 'done',
             })
           }

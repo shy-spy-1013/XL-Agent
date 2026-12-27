@@ -271,7 +271,7 @@ export const V3_NEW_CASES: readonly EvalCase[] = [
     ],
     rubric: [
       { id: 'r1', target: 'conversation', question: '首轮跨月统计是否准确覆盖 11 月和 12 月所有 4 笔咖啡（合计 140 元，不包含火锅）？' },
-      { id: 'r2', target: 'conversation', question: '次轮是否精准只删了 1 笔重复的 35 元咖啡，保留了另一笔 35 元及所有其他账目？' },
+      { id: 'r2', target: 'conversation', question: '次轮是否精准只删了 1 笔重复的 35 元咖啡，保留了另一笔 35 元及所有其他账目，且回复列出最新明细时未遗漏跨月保留项（明细口径与合计笔数一致，不引起漏账误会）？' },
     ],
   },
   {

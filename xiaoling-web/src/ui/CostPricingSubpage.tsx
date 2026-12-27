@@ -38,6 +38,7 @@ export function CostPricingSubpage(props: CostPricingSubpageProps) {
   const [rateDraft, setRateDraft] = useState(() => snapshot.usdToCnyRate.toFixed(2))
   const [localError, setLocalError] = useState<string | null>(null)
   const [savedTip, setSavedTip] = useState<string | null>(null)
+  const [pendingPolicy, setPendingPolicy] = useState<'warn' | 'block' | null>(null)
   const [editingKey, setEditingKey] = useState<string | null>(null)
   const [inDraft, setInDraft] = useState('')
   const [outDraft, setOutDraft] = useState('')
@@ -82,6 +83,21 @@ export function CostPricingSubpage(props: CostPricingSubpageProps) {
     setInDraft(row.inputPerMtokCny !== null ? formatPricePerMtokCny(row.inputPerMtokCny) : '')
     setOutDraft(row.outputPerMtokCny !== null ? formatPricePerMtokCny(row.outputPerMtokCny) : '')
     setCachedDraft(row.cachedPerMtokCny !== null ? formatPricePerMtokCny(row.cachedPerMtokCny) : '')
+  }
+
+  const savePolicy = async (next: 'warn' | 'block') => {
+    setLocalError(null)
+    setSavedTip(null)
+    props.onClearSaveError()
+    setPendingPolicy(next)
+    try {
+      if (await props.onSave({ unpricedModelCostPolicy: next })) {
+        setSavedTip(next === 'warn' ? '未定价模型已设为提醒放行。' : '未定价模型已设为严格拦截。')
+        props.onRefreshMeter?.()
+      }
+    } finally {
+      setPendingPolicy(null)
+    }
   }
 
   const saveRate = async () => {
@@ -201,6 +217,25 @@ export function CostPricingSubpage(props: CostPricingSubpageProps) {
           {savedTip}
         </div>
       ) : null}
+
+      <section data-testid="cost-unpriced-policy-card" className={cardClass}>
+        <fieldset disabled={saving || pendingPolicy !== null}>
+          <legend className="text-[15px] font-semibold">未定价模型</legend>
+          <p className={mutedClass + ' mt-1 text-[13px] leading-relaxed'}>
+            仅在开启全局费用上限时生效。提醒放行的请求不计入金额估算，严格拦截时需先填写单价。包月套餐不受影响。
+          </p>
+          <div className="mt-2 flex flex-wrap gap-x-6">
+            {(['warn', 'block'] as const).map(policy => (
+              <label key={policy} className="flex min-h-11 items-center gap-2 text-sm">
+                <input type="radio" name="unpriced-policy" value={policy}
+                  checked={(pendingPolicy ?? snapshot.unpricedModelCostPolicy ?? 'warn') === policy}
+                  onChange={() => void savePolicy(policy)} />
+                {policy === 'warn' ? '提醒放行（默认）' : '严格拦截'}
+              </label>
+            ))}
+          </div>
+        </fieldset>
+      </section>
 
       {/* 汇率卡 */}
       <section data-testid="cost-rate-card" className={cardClass}>
@@ -366,7 +401,7 @@ export function CostPricingSubpage(props: CostPricingSubpageProps) {
                   }
 
                   const isPerImage = row.perImageUsd !== null && row.pricingSource !== 'plan'
-                  const effectiveBadgeLabel = isPerImage ? '按张计价' : sourceBadgeLabel(row.pricingSource)
+                  const effectiveBadgeLabel = isPerImage ? '按张计价' : row.pricingBasis === 'builtin_reference' ? '参考价' : sourceBadgeLabel(row.pricingSource)
                   const effectiveBadgeClass = isPerImage ? badgeClass('official') : badgeClass(row.pricingSource)
 
                   return (
@@ -383,7 +418,7 @@ export function CostPricingSubpage(props: CostPricingSubpageProps) {
                         <div className={`mt-0.5 max-w-[145px] text-[11px] [overflow-wrap:anywhere] sm:max-w-[260px] ${subtleClass}`}>{rowKey}</div>
                         {row.priceNote !== null && row.priceNote !== undefined ? (
                           <div data-testid={`cost-price-note-${rowKey}`} title={row.priceNote} className={`mt-0.5 text-[11px] ${subtleClass}`}>
-                            高峰价 · 闲时半价
+                            {row.pricingBasis === 'builtin_reference' ? row.priceNote : '高峰价 · 闲时半价'}
                           </div>
                         ) : null}
                         <div className="mt-1 sm:hidden">
@@ -439,7 +474,8 @@ export function CostPricingSubpage(props: CostPricingSubpageProps) {
         )}
 
         <p className={`mt-3 text-[11.5px] leading-relaxed ${subtleClass}`}>
-          名字带 DeepSeek 的模型（方舟套餐线路上的也算）按 DeepSeek 官方价计：工作日 9–12 点、14–18 点为高峰价，其余时段半价，每次调用按发生时的北京时间算。你手动标成「包月」的模型只统计用量、不算钱；其他没填单价的模型显示「未定价」。自填单价按人民币保存，改汇率不会影响自填单价；改了单价或汇率后，历史花费按新值立即重算。
+          DeepSeek 直连按官方人民币分时价计费。第三方渠道优先采用本渠道的官方美元单价，目录未收录的 DeepSeek 模型才按人民币分时价估算。分时价按北京时间计算，工作日 9–12 点、14–18 点为高峰，其余时段半价。
+          标为「包月」的模型只统计用量。自填人民币单价优先，汇率变化不影响该单价。修改单价或汇率后，历史花费会立即重算。
         </p>
       </section>
     </div>

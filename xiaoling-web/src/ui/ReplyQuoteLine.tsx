@@ -1,5 +1,5 @@
 import type { HumanInputReplyTo } from '@personal/event-bus/reply-quote'
-import type { ReplyTarget } from './message-threading.ts'
+import { formatQuotePreview, type ReplyTarget } from './message-threading.ts'
 
 /** 输入框保留原话供预览，只有发送时才截短兜底片段。 */
 export type ComposerQuoteTarget = HumanInputReplyTo & { snippet: string }
@@ -21,18 +21,19 @@ export interface ReplyCardProps {
 
 export function ReplyQuoteLine({ replyTo, onJumpToSeq, align = 'left' }: ReplyCardProps) {
   if (!replyTo || !onJumpToSeq) return null
+  const preview = formatQuotePreview(replyTo.fullText ?? replyTo.targetText)
   return (
     <button
       type="button"
       data-testid="reply-quote-link"
       data-target-seq={replyTo.targetSeq}
       title={replyTo.fullText ?? replyTo.targetText}
-      aria-label={`回到原话：${replyTo.targetText}`}
+      aria-label={`回到原话：${preview}`}
       onClick={() => onJumpToSeq(replyTo.targetSeq)}
       className={`a-text-2 a-hover flex min-h-8 min-w-0 w-fit items-center gap-1.5 rounded-lg px-1.5 text-left text-[13px] transition-colors ${align === 'right' ? 'self-end max-w-[82%]' : 'self-start max-w-full -mb-2 -ml-1.5'}`}
     >
       <span aria-hidden="true" className="a-text-3 shrink-0 text-base leading-none">↳</span>{' '}
-      <span className="truncate">{replyTo.targetText}</span>
+      <span className="truncate">{preview}</span>
     </button>
   )
 }

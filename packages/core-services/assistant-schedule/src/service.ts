@@ -1,4 +1,10 @@
 import {
+  compareAndUpdateAssistantSchedule,
+  compareAndUpdateAssistantScheduleFire,
+  findAssistantScheduleFire,
+  isLatestAssistantScheduleFire,
+  listPendingDispatchFires,
+  listEnqueuedFires,
   getAssistantSchedule,
   getAssistantScheduleFire,
   insertAssistantSchedule,
@@ -16,6 +22,8 @@ import {
   type EngineStore,
 } from '@personal/persistence'
 import {
+  computeScheduleConfirmDigest,
+  type ScheduleExpectation,
   beijingParts,
   describeAssistantRule,
   formatBeijingDateTime,
@@ -32,7 +40,7 @@ import {
   type AssistantScheduleRule,
   type AssistantScheduleStatus,
   type AssistantScheduleUpdatePatch,
-  type AssistantScheduleView,
+  type DispatchScheduleView as AssistantScheduleView,
   type AssistantRepeatKind,
 } from './contract.ts'
 
@@ -45,6 +53,11 @@ export class AssistantScheduleError extends Error {
     this.code = code
   }
 }
+
+type Delivery = void | { status: 'skipped'; detail: string } | { status: 'enqueued'; taskId: string } | { status: 'completed'; detail?: string }
+type DispatchInspection = { state: 'missing' | 'unknown' } |
+  { state: 'enqueued' | 'running' | 'completed' | 'failed' | 'skipped'; taskId: string; detail?: string }
+type DispatchOutcome = { status: 'completed' | 'failed' | 'reconcile_required'; detail?: string }
 
 export interface AssistantScheduleServiceOptions {
   store: EngineStore
@@ -65,7 +78,8 @@ export interface AssistantScheduleServiceOptions {
     scheduleId?: string
     title?: string
     instruction?: string
-  }) => void | Promise<void>
+  }) => Delivery | Promise<Delivery>
+  inspectDispatch?: (inputId: string) => DispatchInspection | Promise<DispatchInspection>
   /** 到点后通知宿主（23b 推送通道在此接入）。 */
   onFired?: (event: { schedule: AssistantScheduleView; fire: AssistantScheduleFireRow }) => void
   onRemoved?: (scheduleId: string) => void
@@ -128,7 +142,7 @@ export class AssistantScheduleService {
 
   start(): void {
     if (this.timer !== undefined) return
-    void this.tick().catch((error) => this.options.onError?.(error))
+    void this.recoverPendingDispatches().then(() => this.timer ? this.tick() : undefined).catch(error => this.options.onError?.(error))
     this.timer = setInterval(() => {
       void this.tick().catch((error) => this.options.onError?.(error))
     }, this.tickIntervalMs)
@@ -163,6 +177,7 @@ export class AssistantScheduleService {
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
       version: row.version,
+      confirmDigest: computeScheduleConfirmDigest(row),
     }
   }
 
@@ -234,7 +249,17 @@ export class AssistantScheduleService {
   /** 同一任务的「建结果对话」只允许一个在途（快速连点确认不会建出两个对话）。 */
   private readonly resultSessionInFlight = new Map<string, Promise<string>>()
 
-  private ensureResultSession(id: string): Promise<string> {
+  private async ensureResultSession(id: string): Promise<string> {
+    const sessionId = await this.prepareResultSession(id)
+    return withAssistantScheduleTransaction(this.store, () => {
+      const row = this.require(id)
+      if (row.resultSessionId !== null) return row.resultSessionId
+      updateAssistantSchedule(this.store, id, { resultSessionId: sessionId }, this.now())
+      return sessionId
+    })
+  }
+
+  private prepareResultSession(id: string): Promise<string> {
     const inFlight = this.resultSessionInFlight.get(id)
     if (inFlight !== undefined) return inFlight
     const job = this.createResultSessionOnce(id).finally(() => this.resultSessionInFlight.delete(id))
@@ -249,7 +274,6 @@ export class AssistantScheduleService {
       throw new AssistantScheduleError('当前环境不能新建结果对话，AI 任务暂不可用', 'unavailable')
     }
     const sessionId = await this.options.createResultSession({ title: `定时任务 · ${row.title}`, scheduleId: id })
-    updateAssistantSchedule(this.store, id, { resultSessionId: sessionId }, this.now())
     return sessionId
   }
 
@@ -327,40 +351,59 @@ export class AssistantScheduleService {
     return removed
   }
 
-  /** 用户在确认卡上点「确认创建」。 */
-  async confirm(id: string): Promise<AssistantScheduleView> {
-    const row = this.require(id)
-    if (row.status !== 'pending_confirm') return this.view(row)
-    const now = this.now()
-    const rule = JSON.parse(row.ruleJson) as AssistantScheduleRule
-    const nextAt = nextAssistantOccurrence(rule, now)
-    if (nextAt === null) throw new AssistantScheduleError('这个时间已经过去了，先改个时间再确认')
-    await this.ensureResultSession(id)
-    return this.view(updateAssistantSchedule(this.store, id, { status: 'active', nextAt }, this.now())!)
+  private readonly confirmations = new Map<string, Promise<AssistantScheduleView>>()
+
+  async confirm(id: string, expected?: ScheduleExpectation): Promise<AssistantScheduleView> {
+    const conflict = () => new AssistantScheduleError('该任务状态已变更，请刷新后重试', 'conflict')
+    const row = getAssistantSchedule(this.store, id)
+    if (row?.status !== 'pending_confirm') throw conflict()
+    const digest = computeScheduleConfirmDigest(row)
+    if ((expected?.expectedVersion !== undefined && expected.expectedVersion !== row.version) ||
+        (expected?.expectedDigest !== undefined && expected.expectedDigest !== digest)) throw conflict()
+    const key = [id, row.version, digest].join(':')
+    const pending = this.confirmations.get(key)
+    if (pending) return pending
+    const job = this.prepareResultSession(id).then(resultSessionId => withAssistantScheduleTransaction(this.store, () => {
+      const latest = getAssistantSchedule(this.store, id)
+      if (latest?.status !== 'pending_confirm' || latest.version !== row.version ||
+          computeScheduleConfirmDigest(latest) !== digest) throw conflict()
+      const now = this.now()
+      const nextAt = nextAssistantOccurrence(JSON.parse(latest.ruleJson), now)
+      if (nextAt === null) throw new AssistantScheduleError('这个时间已经过去了，先改个时间再确认')
+      const saved = compareAndUpdateAssistantSchedule(this.store, id, latest, { status: 'active', nextAt, resultSessionId }, now)
+      if (!saved) throw conflict()
+      return this.view(saved)
+    })).finally(() => this.confirmations.delete(key))
+    this.confirmations.set(key, job)
+    return job
   }
 
   // ───────────────────────── 到点 ─────────────────────────
 
   /** 「现在执行一次」：不影响原定的下一次时间。 */
   async runNow(id: string): Promise<{ schedule: AssistantScheduleView; fireId: string | null }> {
-    const row = this.require(id)
-    if (row.status === 'pending_confirm') throw new AssistantScheduleError('这条 AI 任务还没确认创建')
-    const now = this.now()
-    // 手动执行与正式到点可能同一毫秒：唯一键冲突时顺延 1ms（手动执行永远算一次新的）。
-    let fire: AssistantScheduleFireRow | undefined
-    for (let offset = 0; fire === undefined && offset < 50; offset += 1) {
-      fire = insertAssistantScheduleFire(this.store, {
-        scheduleId: row.id,
-        occurrenceAt: now + offset,
-        dueAt: now,
-        firedAt: now,
-        status: row.kind === 'reminder' ? 'reminded' : 'submitted',
-        detail: 'manual',
-      })
-    }
-    if (fire === undefined) return { schedule: this.view(row), fireId: null }
-    updateAssistantSchedule(this.store, row.id, { lastFireAt: now, lastResult: fire.status, lastError: null }, now)
-    if (row.kind === 'ai_task') await this.deliver(row.id, fire)
+    const { row, fire } = withAssistantScheduleTransaction(this.store, () => {
+      const row = this.require(id)
+      if (row.status === 'pending_confirm') throw new AssistantScheduleError('这条 AI 任务还没确认创建')
+      const now = this.now()
+      // 手动执行与正式到点可能同一毫秒：唯一键冲突时顺延 1ms（手动执行永远算一次新的）。
+      let fire: AssistantScheduleFireRow | undefined
+      for (let offset = 0; fire === undefined && offset < 50; offset += 1) {
+        fire = insertAssistantScheduleFire(this.store, {
+          scheduleId: row.id,
+          occurrenceAt: now + offset,
+          dueAt: now,
+          firedAt: now,
+          status: row.kind === 'reminder' ? 'reminded' : 'pending_dispatch',
+          detail: 'manual',
+        })
+      }
+      if (fire === undefined) return { row, fire }
+      updateAssistantSchedule(this.store, row.id, { lastFireAt: now, lastResult: fire.status, lastError: null }, now)
+      return { row, fire }
+    })
+    if (!fire) return { schedule: this.view(row), fireId: null }
+    if (row.kind === 'ai_task') await this.dispatchFire(row.id, fire)
     this.notifyFired(row.id, fire.id)
     return { schedule: this.get(row.id), fireId: fire.id }
   }
@@ -386,7 +429,7 @@ export class AssistantScheduleService {
           continue
         }
         report.fired.push(due.id)
-        if (due.kind === 'ai_task') await this.deliver(due.id, outcome.fire)
+        if (due.kind === 'ai_task') await this.dispatchFire(due.id, outcome.fire)
         this.notifyFired(due.id, outcome.fire.id)
       } catch (error) {
         report.failed.push({ scheduleId: due.id, reason: error instanceof Error ? error.message : String(error) })
@@ -427,7 +470,7 @@ export class AssistantScheduleService {
       }
       const late = now - latest > this.graceMs
       const skip = late && row.missedPolicy === 'skip'
-      const status: AssistantFireStatus = skip ? 'skipped' : row.kind === 'reminder' ? 'reminded' : 'submitted'
+      const status: AssistantFireStatus = skip ? 'skipped' : row.kind === 'reminder' ? 'reminded' : 'pending_dispatch'
       const fire = insertAssistantScheduleFire(this.store, {
         scheduleId: row.id,
         occurrenceAt: latest,
@@ -446,28 +489,104 @@ export class AssistantScheduleService {
     })
   }
 
-  private async deliver(scheduleId: string, fire: AssistantScheduleFireRow): Promise<void> {
+  private readonly dispatching = new Set<string>()
+
+  private transition(fire: AssistantScheduleFireRow, status: AssistantFireStatus, detail?: string) {
+    return withAssistantScheduleTransaction(this.store, () => {
+      const note = detail?.slice(0, 500) ?? null
+      if (!compareAndUpdateAssistantScheduleFire(this.store, fire.id, fire.status, status, note)) return false
+      if (isLatestAssistantScheduleFire(this.store, fire)) {
+        updateAssistantSchedule(this.store, fire.scheduleId, {
+          lastResult: status, lastError: status === 'failed' || status === 'reconcile_required' ? note : null,
+        }, this.now())
+      }
+      return true
+    })
+  }
+
+  reportDispatchOutcome(inputId: string, outcome: DispatchOutcome) {
+    const fire = findAssistantScheduleFire(this.store, inputId)
+    if (!fire || !['dispatching', 'enqueued', 'reconcile_required'].includes(fire.status)) return false
+    return this.transition(fire, outcome.status, outcome.detail ?? fire.detail ?? undefined)
+  }
+
+  private async dispatchFire(scheduleId: string, fire: AssistantScheduleFireRow, recovering = false): Promise<void> {
+    if (fire.status !== 'pending_dispatch' || !this.transition(fire, 'dispatching', fire.detail ?? undefined)) return
+    this.dispatching.add(fire.id)
+    const claimed = { ...fire, status: 'dispatching' }
+    const inputId = `assistant-schedule:${fire.id}`
     try {
       const sessionId = await this.ensureResultSession(scheduleId)
       if (this.options.deliverAiTask === undefined) {
         throw new AssistantScheduleError('当前环境不能执行 AI 任务', 'unavailable')
       }
       const row = this.require(scheduleId)
-      await this.options.deliverAiTask({
-        sessionId,
-        inputId: `assistant-schedule:${fire.id}`,
+      if (recovering && !this.canResume(row, fire)) {
+        this.transition(claimed, 'skipped', row.status)
+        return
+      }
+      const result = await this.options.deliverAiTask({
+        sessionId, inputId,
         text: `【定时任务 · ${row.title}】${row.body}\n\n（这是用户事先设定、到点自动发出的任务，请直接完成并给出结果。）`,
-        scheduleId: row.id,
-        title: row.title,
-        instruction: row.body,
+        scheduleId: row.id, title: row.title, instruction: row.body,
       })
+      if (result && result.status !== 'enqueued') this.transition(claimed, result.status, result.detail)
+      else this.transition(claimed, 'enqueued', result ? result.taskId : undefined)
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)
-      const now = this.now()
-      updateAssistantScheduleFire(this.store, fire.id, { status: 'failed', detail: reason.slice(0, 500) })
-      const row = getAssistantSchedule(this.store, scheduleId)
-      if (row !== undefined) updateAssistantSchedule(this.store, scheduleId, { lastResult: 'failed', lastError: reason.slice(0, 500) }, now)
+      const uncertain = (error as { uncertain?: boolean } | null)?.uncertain ||
+        /timeout|timed out|ECONNRESET|ETIMEDOUT|AbortError|超时|不确定|回执不明/iu.test(String(error))
+      this.transition(claimed, uncertain ? 'reconcile_required' : 'failed', reason)
       throw error
+    } finally {
+      this.dispatching.delete(fire.id)
+    }
+  }
+
+  private canResume(row: AssistantScheduleRow, fire: AssistantScheduleFireRow) {
+    if (row.status === 'active') return true
+    const rule = JSON.parse(row.ruleJson) as AssistantScheduleRule
+    return row.status === 'done' && rule.repeat === 'once' && row.nextAt === null &&
+      (rule.at === fire.occurrenceAt || fire.detail === 'manual')
+  }
+
+  async inspectDispatch(inputId: string) {
+    const fire = findAssistantScheduleFire(this.store, inputId)
+    const key = fire ? `assistant-schedule:${fire.id}` : inputId
+    const downstream = await this.options.inspectDispatch?.(key) ?? { state: 'unknown' as const }
+    return { fire, downstream }
+  }
+
+  async recoverPendingDispatches() {
+    const fires = listPendingDispatchFires(this.store)
+    // 回写之前退出的任务也要核对，绝不重发已入队记录。
+    if (this.options.inspectDispatch) fires.push(...listEnqueuedFires(this.store))
+    for (const fire of fires) {
+      if (this.dispatching.has(fire.id)) continue
+      const inputId = `assistant-schedule:${fire.id}`
+      let inspected: DispatchInspection
+      try {
+        inspected = await this.options.inspectDispatch?.(inputId) ?? { state: 'missing' }
+      } catch {
+        inspected = { state: 'unknown' }
+      }
+      if ('taskId' in inspected) {
+        const status = inspected.state === 'running' ? 'enqueued' : inspected.state
+        if (status !== fire.status) this.transition(fire, status, status === 'enqueued' ? inspected.taskId : inspected.detail ?? inspected.taskId)
+      } else if (fire.status !== 'pending_dispatch' || inspected.state === 'unknown') {
+        this.transition(fire, 'reconcile_required', '无法确认上次派发结果，请核对。')
+      } else {
+        const row = getAssistantSchedule(this.store, fire.scheduleId)
+        if (!row || !this.canResume(row, fire)) {
+          this.transition(fire, 'skipped', row?.status ?? 'deleted')
+          continue
+        }
+        try {
+          await this.dispatchFire(row.id, fire, true)
+        } catch (error) {
+          this.options.onError?.(error)
+        }
+      }
     }
   }
 

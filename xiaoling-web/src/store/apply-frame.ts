@@ -4,7 +4,7 @@ import { extractReplyQuoteFromContent, type ReplyQuoteMeta } from '@personal/eve
 import type { FollowFrame, ServerEvent, SnapshotFrame } from '@personal/event-bus/envelope'
 import type { SessionContextMeterSnapshot } from '@personal/cost-metering/contract'
 import { extractUploadedFilesFromContent, type FileAttachmentSummary } from '@personal/document-reader/context'
-import type { AssistantScheduleNoticeKind, AssistantScheduleView } from '@personal/assistant-schedule/contract'
+import type { AssistantScheduleNoticeKind, DispatchScheduleView as AssistantScheduleView } from '@personal/assistant-schedule/contract'
 import { ASSISTANT_TASK_NOTICE_RECORD_TYPE, type AssistantTaskNoticePayload } from '@personal/assistant-tasks/contract'
 import { ASSISTANT_SKILL_NOTICE_RECORD_TYPE, type SkillNoticePayload } from '../protocol/skill-contract.ts'
 import { ASSISTANT_APPROVAL_RECORD_TYPE, MAIL_NOTICE_RECORD_TYPE, type ApprovalTicketView } from '@personal/assistant-connectors/contract'

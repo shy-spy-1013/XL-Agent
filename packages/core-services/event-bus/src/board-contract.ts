@@ -647,6 +647,7 @@ export interface ModelCatalogModelView {
 /** `bus/modelCatalog`：网页模型选择入口的只读数据面（无运行时 = available:false）。 */
 export interface ModelCatalogResponse {
   fallbackRouteId?: string | null
+  allowCrossProviderSameModel?: boolean
   available: boolean
   reason?: string
   generatedAt: number
@@ -733,6 +734,7 @@ export interface SettingsGuardrailThresholdsView {
   task_token_max: number
   global_token_max: number | null
   global_cost_max_usd: number | null
+  unpriced_model_cost_policy?: 'warn' | 'block'
   rate_per_minute: number
   tool_failure_streak: number
   single_request_output_max_tokens: number
@@ -965,6 +967,7 @@ export type PersonalMemoryCategoryView = 'preference' | 'profile' | 'project' | 
 
 /** 单条个人记忆（网页读面；content 已脱敏）。 */
 export interface PersonalMemoryItemView {
+  carryMode?: 'full' | 'index' | 'omitted'
   id: string
   content: string
   summary?: string
@@ -998,6 +1001,10 @@ export interface PersonalMemoryListResponse {
   reason?: string
   items: PersonalMemoryItemView[]
   pinnedCount: number
+  pinnedFullCount?: number
+  pinnedIndexCount?: number
+  pinnedOmittedCount?: number
+  coreCharBudget?: number
   pinnedLimit: number
   settings: PersonalMemorySettingsView
 }
@@ -1091,3 +1098,11 @@ export type AssistantSearchHitV2 = Omit<AssistantSearchHitV3, 'kind'> & { kind: 
 export type AssistantSearchHit = Omit<AssistantSearchHitV2, 'kind'> & { kind: Exclude<AssistantSearchHitV2['kind'], 'calendar'> }
 export type { ClippingRecord as AssistantClipping } from '../../assistant-clippings/src/contract.ts'
 export type { Watch as AssistantWatch } from '../../assistant-watches/src/index.ts'
+
+export type AssistantScheduleConfirmExpected = import('@personal/assistant-schedule/contract').ScheduleExpectation
+export type AssistantSkillsUndoResult = {
+  status: 'undone' | 'conflict' | 'missing'
+  write: import('@personal/assistant-skills').SkillRecordedWrite
+  conflict?: import('@personal/assistant-skills').SkillRecordedWrite['undoConflict']
+  recentRuns: import('@personal/assistant-skills').PersonalSkillRunView[]
+}

@@ -58,7 +58,7 @@ import {
   ASSISTANT_SCHEDULE_TOOL_NAMES,
   type AssistantScheduleNoticePayload,
   type AssistantScheduleNoticeKind,
-  type AssistantScheduleView,
+  type DispatchScheduleView as AssistantScheduleView,
 } from '@personal/assistant-schedule/contract'
 import {
   ASSISTANT_TASK_NOTICE_RECORD_TYPE,
@@ -1679,7 +1679,7 @@ function createDailyTools(deps: AssistantToolsDeps): ToolDefinition[] {
       if (action === 'list') return daily.listTodos({ status, query })
       if (action === 'add') {
         const item = daily.createTodo({ ...patch, title: title ?? '' })
-        worker?.onLocalWrite?.({ kind: 'todo', targetId: item.id, label: item.title })
+        worker?.onLocalWrite?.({ kind: 'todo', targetId: item.id, expectedVersion: item.version, snapshot: { ...item }, label: item.title })
         return item
       }
       if (!id) throw new DailyInputError('请先查到要操作的待办。')
@@ -1714,14 +1714,14 @@ function createDailyTools(deps: AssistantToolsDeps): ToolDefinition[] {
           appendPluginRecord(session, SESSION_FILE_NOTICE_RECORD_TYPE, { turn: currentTurnOfEvents(session.ownEvents()), file, createdAt: deps.now() })
         } catch { /* 文件已经登记，仍可从本对话文件列表打开。 */ }
       }
-      return { text: `已生成《${file.name}》，共 ${result.entryCount} 笔，可在对话文件中查看。${result.expenseComparison ?? ''}` }
+      return { text: `已生成《${file.name}》（文件编号 ${file.id}），共 ${result.entryCount} 笔，可在对话文件中查看。${result.expenseComparison ?? ''}` }
     } catch (e) {
       return { text: isDailyInputError(e) || (e instanceof Error && e.name === 'SessionFileError') ? e.message : '账单导出失败，请稍后重试。' }
     }
   }
   const ledger = defineTool({
     name: 'manage_ledger', description: (readOnly ? '只读账本。' : '收支元。明确要求或无合适分类才config建类。批改category筛选，toCategory迁入。')
-      + 'summary报支出较上月变化。export报表html，可传advice，勿手写HTML。',
+      + 'summary报支出较上月变化。export报表html，可传advice，勿手写HTML。删改后报合计时，所列明细笔数与口径须同合计一致，勿漏跨月项。',
     parameters: {
       action: { ...str, required: true, enum: ['add','list','summary','update','delete','export','config','batch_update'] },
       op: { ...str, enum: LEDGER_OPS }, toCategory: str, keyword: str, ids: { type: 'array', items: str }, noteAppend: { type: 'boolean' },
@@ -1775,7 +1775,7 @@ function createDailyTools(deps: AssistantToolsDeps): ToolDefinition[] {
           const item = daily.createLedger({
             kind: kind ?? 'expense', amountCents: parseAmountToCents(amountYuan), category: category ?? '其他', entryDate, note,
           })
-          worker?.onLocalWrite?.({ kind: 'ledger', targetId: item.id, label: item.category + ' ' + formatYuanFromCents(item.amountCents) + ' 元' })
+          worker?.onLocalWrite?.({ kind: 'ledger', targetId: item.id, expectedVersion: item.version, snapshot: { ...item }, label: item.category + ' ' + formatYuanFromCents(item.amountCents) + ' 元' })
           return item
         }
         if (!id) throw new DailyInputError('请先查到要操作的账目。')
@@ -1814,7 +1814,7 @@ function createClippingTools(deps: AssistantToolsDeps): ToolDefinition[] {
   })
   if (deps.backgroundWorker?.readOnlyFinish) return [search]
   const save = defineTool({
-    name: 'save_clipping', description: '仅按用户要求存档，待批准勿报成功。',
+    name: 'save_clipping', description: '仅按用户要求直接存档（自动命名，勿先 drive_list），待批准勿报成功。',
     parameters: {
       kind, title: { type: 'string', required: true },
       fields: { type: 'array', items: { type: 'object', additionalProperties: false, properties: {

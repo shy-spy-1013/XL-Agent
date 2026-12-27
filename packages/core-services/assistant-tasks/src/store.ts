@@ -55,6 +55,7 @@ interface RawTaskRow {
 }
 
 export interface InsertAssistantTaskInput {
+  idempotencyKey?: string
   readonly id: string
   readonly sourceSessionId: string
   readonly sourceSessionTitle: string
@@ -236,7 +237,14 @@ export class AssistantTaskStore {
       CREATE INDEX IF NOT EXISTS assistant_bg_tasks_session_idx
         ON assistant_background_tasks (source_session_id, created_at DESC);
     `)
-    this.ensureColumns()
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.ensureColumns()
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.close()
+      throw error
+    }
   }
 
   private ensureColumns(): void {
@@ -245,6 +253,7 @@ export class AssistantTaskStore {
         .map((col) => col.name),
     )
     const additions: Array<[string, string]> = [
+      ['idempotency_key', 'ALTER TABLE assistant_background_tasks ADD COLUMN idempotency_key TEXT'],
       ['action_no', 'ALTER TABLE assistant_background_tasks ADD COLUMN action_no INTEGER NOT NULL DEFAULT 1'],
       ['approval_phase', "ALTER TABLE assistant_background_tasks ADD COLUMN approval_phase TEXT NOT NULL DEFAULT 'open'"],
       ['after_approval', "ALTER TABLE assistant_background_tasks ADD COLUMN after_approval TEXT NOT NULL DEFAULT ''"],
@@ -258,25 +267,40 @@ export class AssistantTaskStore {
     for (const [col, ddl] of additions) {
       if (!existing.has(col)) this.db.exec(ddl)
     }
+    this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS assistant_bg_tasks_idem_uidx
+      ON assistant_background_tasks(idempotency_key) WHERE idempotency_key IS NOT NULL`)
     if (!existing.has('approval_phase')) {
       // 旧版成功回调把结果拼入目标。迁移后即使重试，也只能做只读收尾。
       this.db.exec("UPDATE assistant_background_tasks SET approval_phase='readonly' WHERE instr(goal,'【审批结果（已由系统处理')>0")
     }
   }
 
+  findByIdempotencyKey(key: string) {
+    const row = this.db.prepare('SELECT * FROM assistant_background_tasks WHERE idempotency_key=?').get(key)
+    return row && toTaskView(row as unknown as RawTaskRow)
+  }
+
+  idempotencyKey(id: string) {
+    const key = this.db.prepare('SELECT idempotency_key FROM assistant_background_tasks WHERE id=?').get(id)?.idempotency_key
+    return typeof key === 'string' ? key : undefined
+  }
+
   insertTask(input: InsertAssistantTaskInput): AssistantTaskView {
     const status = input.status ?? 'queued'
     const maxSteps = input.maxSteps ?? DEFAULT_MAX_BG_TASK_STEPS
     const timeline = JSON.stringify(input.timeline ?? [])
-    this.db.prepare(`
+    const inserted = this.db.prepare(`
       INSERT INTO assistant_background_tasks (
+        idempotency_key,
         id, source_session_id, source_session_title, title, goal, source, schedule_id, episode_id, origin_device_id, origin_channel,
         status, step, max_steps, current_step_text, coarse_phase, model_label,
         summary, bullets_json, full_report, files_json, timeline_json,
         error_friendly, error_tech, source_turn, started_at, completed_at,
         read_at, attempt, after_approval, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, '', '[]', '', '[]', ?, NULL, NULL, ?, NULL, NULL, NULL, 1, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, '', '[]', '', '[]', ?, NULL, NULL, ?, NULL, NULL, NULL, 1, ?, ?, ?)
+      ON CONFLICT(idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
     `).run(
+      input.idempotencyKey ?? null,
       input.id,
       input.sourceSessionId,
       input.sourceSessionTitle,
@@ -298,7 +322,7 @@ export class AssistantTaskStore {
       input.now,
       input.now,
     )
-    return this.getTask(input.id)!
+    return inserted.changes ? this.getTask(input.id)! : this.findByIdempotencyKey(input.idempotencyKey!)!
   }
 
   taskApproval(id: string): TaskApproval | undefined {

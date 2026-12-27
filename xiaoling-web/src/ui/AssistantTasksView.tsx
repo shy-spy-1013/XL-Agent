@@ -27,7 +27,7 @@ const TASK_EXAMPLES: readonly { title: string; subtitle: string; prompt: string 
 function TaskRowCard(props: {
   task: AssistantTaskView
   now: number
-  onOpenSession: (sessionId: string) => void
+  onOpenSession: (sessionId: string, task: AssistantTaskView) => void
   onError: (err: AssistantTaskUiError | null) => void
 }) {
   const { task } = props
@@ -111,7 +111,7 @@ function TaskRowCard(props: {
         <button
           type="button"
           data-testid="bg-task-row-open-chat"
-          onClick={() => props.onOpenSession(task.sourceSessionId)}
+          onClick={() => props.onOpenSession(task.sourceSessionId, task)}
           className={`${BTN_SM} a-text-2 a-hover`}
         >
           去原对话
@@ -126,7 +126,7 @@ function TaskGroupSection(props: {
   testId: string
   items: AssistantTaskView[]
   now: number
-  onOpenSession: (sessionId: string) => void
+  onOpenSession: (sessionId: string, task: AssistantTaskView) => void
   onError: (err: AssistantTaskUiError | null) => void
 }) {
   if (props.items.length === 0) return null
@@ -150,7 +150,7 @@ function TaskGroupSection(props: {
 /** 阶段 1a：专属「后台任务」页面（运行中 / 已完成 / 未完成与已取消 + 空态示例）。 */
 export function AssistantTasksView(props: {
   onBackToChat: () => void
-  onOpenSession: (sessionId: string) => void
+  onOpenSession: (sessionId: string, task: AssistantTaskView) => void
   onDispatchExample: (promptText: string) => void
 }) {
   const items = useAssistantTasksStore((state) => state.items)

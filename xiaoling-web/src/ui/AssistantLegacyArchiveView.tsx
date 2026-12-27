@@ -98,7 +98,9 @@ export function AssistantLegacyArchiveView(props: {
                     <span className={`w-full truncate text-[13px] ${active ? 'font-medium a-text' : ''}`}>{session.title}</span>
                     <span className="flex w-full items-center justify-between text-[11px] a-text-3">
                       <span>{session.messageCount} 条消息</span>
-                      <span>{formatLegacyDate(session.lastActiveAt)}</span>
+                      <span title={'创建于 ' + formatLegacyDate(session.createdAt) + ' · 最后更新 ' + formatLegacyDate(session.lastActiveAt)}>
+                        更新于 {formatLegacyDate(session.lastActiveAt)}
+                      </span>
                     </span>
                   </button>
                 )

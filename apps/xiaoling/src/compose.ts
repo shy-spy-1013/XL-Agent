@@ -424,12 +424,18 @@ export async function composeXiaoling(options: XiaolingComposeOptions): Promise<
   const assistantSchedule = new AssistantScheduleService({
     store,
     ...scheduleOpts,
+    inspectDispatch: inputId => {
+      const run = assistantSkills.findByFireId(inputId)
+      if (!run) return scheduleOpts.inspectDispatch?.(inputId) ?? { state: 'missing' }
+      if (run.status === 'running') return { state: 'unknown' }
+      return { state: run.status === 'failed' || run.status === 'skipped' ? run.status : 'completed', taskId: run.id, detail: run.summary }
+    },
     deliverAiTask: async input => {
       const skill = input.scheduleId && assistantSkills.findByScheduleId(input.scheduleId)
       if (skill) {
-        const run = await assistantSkills.runNow(skill.id,'schedule')
+        const run = await assistantSkills.runNow(skill.id,'schedule',input.inputId)
         if (run.status === 'failed') throw new Error(run.summary)
-        return
+        return { status: run.status === 'skipped' ? 'skipped' : 'completed', detail: run.summary }
       }
       if (!scheduleOpts.deliverAiTask) throw new Error('当前环境不能执行 AI 任务')
       return scheduleOpts.deliverAiTask(input)
@@ -659,6 +665,7 @@ export async function composeXiaoling(options: XiaolingComposeOptions): Promise<
   const bgOpts = options.backgroundTasks
   const notifyOpts = options.notifications
   const assistantTasks: AssistantTasksService = new AssistantTasksService({
+    onDispatchOutcome: (key, outcome) => { assistantSchedule.reportDispatchOutcome(key, outcome) },
     dbPath: bgOpts?.dbPath ?? join(home, 'assistant-tasks.db'),
     ...(bgOpts?.now === undefined ? {} : { now: bgOpts.now }),
     researchBudget: bgOpts?.researchBudget,
@@ -879,7 +886,7 @@ export async function composeXiaoling(options: XiaolingComposeOptions): Promise<
         research: { startedAt: Date.now(), timeoutMs, now: Date.now },maxSteps: bgOpts?.maxSteps ?? 12,
         title: skill.name, goal: data ?? '请按流程卡执行本次任务。',
         onProgress() {},onFileCreated() {},registerSteer() {},setModelLabel() {},onModelInvoked() { invoked = true },
-      },skill,write => recordedWrites.push({ ...write,writeId: randomUUID() }))
+      },skill,write => recordedWrites.push({ ...write,writeId: randomUUID(),undoState: 'idle' }))
       invoked ||= result.modelInvoked
       const parsed = parseSkillWorkerResult(result.text)
       return { ...parsed, recordedWrites }
@@ -911,12 +918,10 @@ export async function composeXiaoling(options: XiaolingComposeOptions): Promise<
     runSkill: runSkillNow,
     notify: notifySkill,
     undo: async write => {
-      if (write.kind === 'todo') assistantDaily.deleteTodo(write.targetId)
-      else if (write.kind === 'ledger') assistantDaily.deleteLedger(write.targetId)
-      else {
-        if (!assistantCalendar.list({ sourceId: 'local' }).some(item => item.id === write.targetId)) throw new Error('找不到本地日程。')
-        await assistantCalendar.mutate({ action: 'cancel',id: write.targetId },await mainId())
-      }
+      const expected = { version: write.expectedVersion!, snapshot: write.snapshot! }
+      if (write.kind === 'todo') return assistantDaily.undoCreateTodo(write.targetId, expected)
+      if (write.kind === 'ledger') return assistantDaily.undoCreateLedger(write.targetId, expected)
+      return assistantCalendar.undoCreateLocalEvent(write.targetId, expected)
     },
   })
   const assistantConnectors: AssistantConnectorsService = new AssistantConnectorsService({

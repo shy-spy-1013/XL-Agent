@@ -370,6 +370,8 @@ export class OpenCodeCompactionEngine extends BasicCompactionEngine {
       headroomTokens: this.headroomTokensFor(target),
     })
     let measurement = this.measureAssistant(agent.session)
+    if (overflow || measurement.totalTokens >= watermarks.hardThresholdTokens * 0.85) assistant.nearHardLine.add(String(agent.id))
+    else assistant.nearHardLine.delete(String(agent.id))
     if (!overflow && measurement.totalTokens < watermarks.hardThresholdTokens) {
       assistant.setContextFallback(String(agent.id), null)
       return null
@@ -571,7 +573,7 @@ export class OpenCodeCompactionEngine extends BasicCompactionEngine {
       })
     } catch (error) {
       if (isInterrupted() || signal.aborted) {
-        return { status: 'aborted', reason: 'interrupted' }
+        return { status: 'aborted', reason: lastConversationTurnSeq(agent.session) !== initialConversationSeq ? 'user-activity' : 'interrupted' }
       }
       return {
         status: 'failed',

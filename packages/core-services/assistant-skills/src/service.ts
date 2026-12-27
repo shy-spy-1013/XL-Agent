@@ -28,7 +28,8 @@ export interface AssistantSkillsOptions {
   bindSchedule?: (binding: SkillScheduleBinding, skill: PersonalSkillView) => Promise<string>
   runSkill?: (skill: PersonalSkillView) => Promise<SkillWorkerResult>
   notify?: Notify
-  undo?: (write: SkillRecordedWrite) => Promise<void>
+  undo?: (write: SkillRecordedWrite) => Promise<{ status: 'undone' | 'missing' } |
+    { status: 'conflict'; diffs: Array<{ field: string; before: string; after: string }> }>
 }
 const dayOf = (ms: number) => new Date(ms + 8 * 3600000).toISOString().slice(0,10)
 const matches = (keywords: string[], text: string) => keywords.some(k => text.toLowerCase().includes(k.toLowerCase()))
@@ -46,7 +47,6 @@ export class AssistantSkillsService {
   private readonly options: AssistantSkillsOptions
   private readonly now: () => number
   private readonly friend: boolean
-  private readonly undoing = new Set<string>()
   private readonly running = new Set<Promise<PersonalSkillRunView>>()
   private readonly pending = new Map<string, Promise<{ handledUids: Set<number> }>>()
 
@@ -83,12 +83,13 @@ export class AssistantSkillsService {
     const old = current ?? existing
     const now = this.now()
     const row: PersonalSkillView = {
-      id: 'skill_' + randomUUID(), linkedScheduleId: null, lastRunAt: null, lastRunStatus: null, lastRunSummary: null,
+      id: 'skill_' + randomUUID(), linkedScheduleId: null, linkedScheduleOwned: true, lastRunAt: null, lastRunStatus: null, lastRunSummary: null,
       createdAt: now, ...old, ...normalized, enabled: input.enabled ?? old?.enabled ?? true, updatedAt: now, version: (old?.version ?? 0) + 1,
     }
     if (row.linkedScheduleId && row.triggerMode !== 'schedule') {
-      this.options.onRemoveSchedule?.(row.linkedScheduleId)
+      if (row.linkedScheduleOwned !== false) this.options.onRemoveSchedule?.(row.linkedScheduleId)
       row.linkedScheduleId = null
+      row.linkedScheduleOwned = true
     }
     this.store.save(row)
     this.clearInactive()
@@ -101,7 +102,7 @@ export class AssistantSkillsService {
   }
   remove(id: string) {
     const skill = this.require(id)
-    if (skill.linkedScheduleId) this.options.onRemoveSchedule?.(skill.linkedScheduleId)
+    if (skill.linkedScheduleId && skill.linkedScheduleOwned !== false) this.options.onRemoveSchedule?.(skill.linkedScheduleId)
     this.store.remove(skill.id)
     this.clearInactive()
     return skill
@@ -113,13 +114,13 @@ export class AssistantSkillsService {
     const skill = this.store.skills({ by: 'linked_schedule_id', value: id })[0]
     return skill && this.visible(skill)
   }
-  linkSchedule(skillId: string, scheduleId: string) {
+  linkSchedule(skillId: string, scheduleId: string, owned = true) {
     const skill = this.require(skillId)
     const linked = scheduleId && this.findByScheduleId(scheduleId)
     if (!scheduleId || (linked && linked.id !== skill.id))
       throw new SkillInputError('请选择尚未关联的定时任务。')
-    if (skill.linkedScheduleId && skill.linkedScheduleId !== scheduleId) this.options.onRemoveSchedule?.(skill.linkedScheduleId)
-    const row = { ...skill, triggerMode: 'schedule' as const, mailFilter: null, linkedScheduleId: scheduleId, updatedAt: this.now(), version: skill.version + 1 }
+    if (skill.linkedScheduleId && skill.linkedScheduleId !== scheduleId && skill.linkedScheduleOwned !== false) this.options.onRemoveSchedule?.(skill.linkedScheduleId)
+    const row = { ...skill, triggerMode: 'schedule' as const, mailFilter: null, linkedScheduleId: scheduleId, linkedScheduleOwned: owned, updatedAt: this.now(), version: skill.version + 1 }
     this.store.save(row)
     this.clearInactive()
     return row
@@ -128,7 +129,7 @@ export class AssistantSkillsService {
     const skill = this.require(input.skillId)
     const id = await this.options.bindSchedule?.(input,skill) ?? input.scheduleId
     if (!id) throw new SkillInputError('请先选择定时任务或设置时间。')
-    try { return this.linkSchedule(skill.id,id) }
+    try { return this.linkSchedule(skill.id,id,!input.scheduleId) }
     catch (error) {
       if (!input.scheduleId) this.options.onRemoveSchedule?.(id)
       throw error
@@ -136,12 +137,12 @@ export class AssistantSkillsService {
   }
   unlinkSchedule(scheduleId: string) {
     const skill = this.findByScheduleId(scheduleId)
-    if (skill) this.store.save({ ...skill, linkedScheduleId: null, updatedAt: this.now(), version: skill.version + 1 })
+    if (skill) this.store.save({ ...skill, linkedScheduleId: null, linkedScheduleOwned: true, updatedAt: this.now(), version: skill.version + 1 })
   }
   unbindSchedule(skillId: string) {
     const skill = this.require(skillId)
     if (skill.linkedScheduleId) {
-      this.options.onRemoveSchedule?.(skill.linkedScheduleId)
+      if (skill.linkedScheduleOwned !== false) this.options.onRemoveSchedule?.(skill.linkedScheduleId)
       this.unlinkSchedule(skill.linkedScheduleId)
     }
     return this.require(skill.id)
@@ -149,14 +150,28 @@ export class AssistantSkillsService {
   findWrite(writeId: string) { return this.store.findWrite(writeId) }
   markWriteUndone(writeId: string) { return this.store.markWriteUndone(writeId) }
   async undoWrite(writeId: string) {
-    const write = this.findWrite(writeId)
-    if (!write || write.undone || this.undoing.has(writeId) || !this.options.undo) throw new SkillInputError('这条记录不存在或已经撤销。')
-    this.undoing.add(writeId)
-    try {
-      await this.options.undo(write)
-      this.markWriteUndone(writeId)
-      return { write: this.findWrite(writeId), recentRuns: this.listRuns(undefined,200) }
-    } finally { this.undoing.delete(writeId) }
+    const claim = this.store.claimWriteUndo(writeId, this.now())
+    let saved: SkillRecordedWrite | undefined
+    if (!claim) {
+      saved = this.findWrite(writeId)
+    } else {
+      const { write, recovering, claimedAt } = claim
+      const verified = Number.isSafeInteger(write.expectedVersion) && write.snapshot && this.options.undo
+      const result = verified ? await verified(write) : { status: 'conflict' as const, diffs: [] }
+      const reconciled = recovering && result.status === 'missing'
+      saved = this.store.finishWriteUndo(writeId, {
+        claimedAt, now: this.now(), status: reconciled ? 'undone' : result.status,
+        note: reconciled ? '记录已不存在，撤销对账完成。' : result.status === 'missing' ? '记录已删除或不在了。' : undefined,
+        conflict: result.status === 'conflict' ? {
+          message: verified ? '已保留你的修改' : '无法核对原始版本，请手动前往对应页面处理。',
+          diffs: result.diffs,
+        } : undefined,
+      })
+    }
+    if (!saved) throw new SkillInputError('找不到这条撤销记录。')
+    const status = saved.undone ? 'undone' : saved.undoState
+    if (status !== 'undone' && status !== 'conflict' && status !== 'missing') throw new SkillInputError('正在撤销，请稍后刷新。')
+    return { status: status as 'undone' | 'conflict' | 'missing', write: saved, conflict: saved.undoConflict, recentRuns: this.listRuns(undefined,200) }
   }
   buildL1Directory() {
     const cards = this.list().filter(s => s.enabled)
@@ -179,12 +194,20 @@ export class AssistantSkillsService {
       recordedWrites: run.recordedWrites },result.title)
     return run
   }
-  runNow(id: string, source: 'manual' | 'schedule' = 'manual') {
+  findByFireId(fireId: string) { return this.store.findByFireId(fireId) }
+
+  runNow(id: string, source: 'manual' | 'schedule' = 'manual', fireId?: string) {
     const skill = this.require(id)
+    const runId = 'run_' + randomUUID()
+    if (fireId && !this.store.claimFire(fireId, skill.id, runId, this.now())) {
+      const existing = this.findByFireId(fireId)
+      if (!existing || existing.status === 'running') throw Object.assign(new SkillInputError('上次执行结果待核对。'), { uncertain: true })
+      return Promise.resolve(existing)
+    }
     const run = this.execute(skill,source,async () => {
       if (!this.options.runSkill) throw new SkillInputError('执行服务暂不可用。')
       return this.options.runSkill(skill)
-    },this.options.notify).finally(() => this.running.delete(run))
+    },this.options.notify,runId).finally(() => this.running.delete(run))
     this.running.add(run)
     return run
   }

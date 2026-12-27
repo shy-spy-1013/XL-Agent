@@ -8,13 +8,22 @@ import { JIANGUOYUN_WEBDAV_PRESET, MAX_DRIVE_BYTES, normalizeDrivePath, type Clo
 import { assertSafeExternalHost } from './ssrf.ts'
 
 export interface DriveCredentials { email: string; appPassword: string }
+export type MovePrecondition = { expectedEtag?: string; expectedModified?: string; expectedSize?: number }
+
+export function moveHeaders(precondition?: MovePrecondition): Record<string, string> {
+  const tag = precondition?.expectedEtag
+  // webdav 读取属性时会去掉 ETag 双引号。HTTP 条件头需要还原。
+  if (tag && !tag.startsWith('W/')) return { 'If-Match': tag.startsWith('"') ? tag : '"' + tag + '"' }
+  return precondition?.expectedModified ? { 'If-Unmodified-Since': precondition.expectedModified } : {}
+}
+
 export interface CloudDriveTransport {
   listDirectory(c: DriveCredentials, path: string): Promise<CloudDriveEntry[]>
   statFile(c: DriveCredentials, path: string): Promise<CloudDriveEntry | null>
   downloadFile(c: DriveCredentials, path: string): Promise<Uint8Array>
   ensureDirectory(c: DriveCredentials, path: string): Promise<void>
   putFile(c: DriveCredentials, path: string, content: string | Uint8Array): Promise<void>
-  moveFile(c: DriveCredentials, source: string, target: string): Promise<void>
+  moveFile(c: DriveCredentials, source: string, target: string, precondition?: MovePrecondition): Promise<void>
 }
 
 export function checkDriveFile(path: string, entry: CloudDriveEntry | null) {
@@ -24,7 +33,44 @@ export function checkDriveFile(path: string, entry: CloudDriveEntry | null) {
 }
 
 export function driveStatus(error: unknown) {
-  return (error as { status?: number } | null)?.status
+  const status = (error as { status?: number } | null)?.status
+  return typeof status === 'number' && Number.isInteger(status) && status >= 100 && status < 600 ? status : undefined
+}
+
+export function isDriveAuthFailure(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code
+  const status = driveStatus(error)
+  return status === 401 || (status === undefined && (code === 'EAUTH' || code === 'auth_expired'))
+}
+
+export async function ensureDriveDirectories(client: Pick<WebDAVClient, 'stat' | 'createDirectory'>, path: string, signal: AbortSignal) {
+  let segment = ''
+  for (const part of normalizeDrivePath(path).split('/').filter(Boolean)) {
+    segment += '/' + part
+    let stage = 'stat'
+    try {
+      const found = await client.stat(segment, { signal }).catch(error => {
+        if (driveStatus(error) === 404 || driveStatus(error) === 409) return null
+        throw error
+      }) as FileStat | null
+      if (found?.type === 'directory') continue
+      if (found) throw Object.assign(new Error('同名文件占用了目录。'), { status: 409 })
+      stage = 'createDirectory'
+      try {
+        await client.createDirectory(segment, { recursive: false, signal })
+      } catch (error) {
+        if (driveStatus(error) !== 405) throw error
+        stage = 'verify'
+        const current = await client.stat(segment, { signal }) as FileStat
+        if (current.type !== 'directory') throw error
+      }
+    } catch (error) {
+      // 只转交白名单字段，不携带响应体、请求头或原始错误消息。
+      throw Object.assign(new Error('网盘目录不可用。'), {
+        stage, path: segment, status: driveStatus(error), code: isDriveAuthFailure(error) ? 'EAUTH' : undefined,
+      })
+    }
+  }
 }
 
 export async function withDriveRetry<T>(run: () => Promise<T>): Promise<T> {
@@ -107,7 +153,7 @@ export class WebDavCloudDriveTransport implements CloudDriveTransport {
 
   async ensureDirectory(c: DriveCredentials, path: string) {
     if (normalizeDrivePath(path) !== '/') await this.request(c, (client, signal) =>
-      client.createDirectory(normalizeDrivePath(path), { recursive: true, signal }))
+      ensureDriveDirectories(client, path, signal))
   }
 
   async putFile(c: DriveCredentials, path: string, content: string | Uint8Array) {
@@ -117,9 +163,9 @@ export class WebDavCloudDriveTransport implements CloudDriveTransport {
     if (!ok) throw Object.assign(new Error('目标文件已存在。'), { status: 412 })
   }
 
-  async moveFile(c: DriveCredentials, source: string, target: string) {
+  async moveFile(c: DriveCredentials, source: string, target: string, precondition?: MovePrecondition) {
     await this.request(c, (client, signal) => client.moveFile(
-      normalizeDrivePath(source), normalizeDrivePath(target), { overwrite: false, signal },
+      normalizeDrivePath(source), normalizeDrivePath(target), { overwrite: false, signal, headers: moveHeaders(precondition) },
     ))
   }
 }

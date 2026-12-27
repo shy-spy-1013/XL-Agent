@@ -776,6 +776,7 @@ export interface EvalPurposeUsage {
 }
 
 export interface EvalUsageSummary {
+  readonly unknownPricingCalls?: number
   readonly byPurpose?: Partial<Record<EvalPurposeKey, EvalPurposeUsage>>
   /** 总输入 token = uncachedInputTokens + cacheReadTokens。 */
   readonly inputTokens: number
@@ -966,6 +967,9 @@ export interface EvalCaseResult {
 }
 
 export interface EvalRunArtifact {
+  readonly expectedCaseIds?: readonly string[]
+  readonly codeRevision?: { gitCommit: string; dirty: boolean }
+  readonly parentRunId?: string
   readonly runId: string
   readonly createdAt: string
   readonly mode: 'real' | 'stub'

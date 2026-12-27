@@ -31,7 +31,10 @@ const KNOWN_GROUP_LABELS: Record<string, string> = {
 const KNOWN_SUITE_TAGS: Record<string, string> = {
   'material-ab': '长材料',
   'v2': '核心 v2',
-  'all': '全量 52 题',
+  'all': '全量',
+  'regression': '回归',
+  'new': '新增',
+  'hard': '高难',
 }
 
 function resolveGroupLabel(raw: string): string {
@@ -45,10 +48,10 @@ function resolveGroupLabel(raw: string): string {
   return /^[A-Za-z0-9_]+$/.test(trimmed) ? trimmed.replaceAll('_', ' · ') : trimmed
 }
 
-function buildExperimentTag(cfg?: EvalRunArtifact['experimentConfig']): string | undefined {
+function buildExperimentTag(cfg: EvalRunArtifact['experimentConfig'], count: number): string | undefined {
   if (!cfg) return undefined
   const parts: string[] = []
-  if (cfg.suiteTag) parts.push(KNOWN_SUITE_TAGS[cfg.suiteTag] ?? cfg.suiteTag)
+  if (cfg.suiteTag) parts.push((KNOWN_SUITE_TAGS[cfg.suiteTag] ?? cfg.suiteTag) + ' ' + count + ' 题')
   if (typeof cfg.materialRetentionTurns === 'number' && Number.isFinite(cfg.materialRetentionTurns)) {
     parts.push(`保留${cfg.materialRetentionTurns}轮`)
   }
@@ -219,7 +222,7 @@ export function loadDashboard(source: string, mode: Mode) {
       // Display collection time in Beijing regardless of the host timezone.
       const beijing = new Date(Date.parse(run.createdAt) + 8 * 3600_000).toISOString()
       const time = beijing.slice(5,10).replace('-', '/') + ' ' + beijing.slice(11,16)
-      const tag = buildExperimentTag(run.experimentConfig)
+      const tag = buildExperimentTag(run.experimentConfig, run.results.length)
       seenUids.add(run.runId)
       runs.push({
         uid: run.runId,

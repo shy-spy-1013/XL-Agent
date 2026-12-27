@@ -113,7 +113,7 @@ export function LedgerFiles({ initial, close }: { initial: LedgerPanel; close(me
             <option value="month">当前月 · {month}</option><option value="year">{month.slice(0,4)} 全年</option>
             <option value="all">全部</option><option value="range">自定义范围</option>
           </select>
-          {scope === 'range' && <div className="flex w-full min-w-0 items-center gap-1 sm:w-auto"
+          {scope === 'range' && <div className="xl-ledger-range flex w-full min-w-0 items-center gap-1 sm:w-auto"
             onBlur={commitDates} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); commitDates() } }}>
             <input type="date" aria-label="开始日期" className={field + ' flex-1'} value={fromDraft} onChange={e => setFromDraft(e.target.value)} />
             至<input type="date" aria-label="结束日期" className={field + ' flex-1'} value={toDraft} onChange={e => setToDraft(e.target.value)} />

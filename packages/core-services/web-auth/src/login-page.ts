@@ -104,54 +104,79 @@ export const LOGIN_PAGE_HEADERS = Object.freeze({
 const PAGE_STYLE = `
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;padding:0}
-:root{color-scheme:light}
+:root{
+  color-scheme:light;--bg:#faf9f5;--surface:#fffefa;--field:#fff;--ink:#24211f;--muted:#6b625b;--border:#dbd5cf;
+  --gold:#995412;--wash:#f9e5c9;--lilac:#e9e6fb;--error:#b42318;--alert:#fef3f2
+}
+:root:has(#night:checked){
+  color-scheme:dark;--bg:#111112;--surface:#1c1b1a;--field:#242321;--ink:#f7f1ea;--muted:#c0b6ad;--border:#544d47;
+  --gold:#ffcb88;--wash:#38271c;--lilac:#252139;--error:#ffb0a5;--alert:#411f20
+}
 body{
-  min-height:100vh;display:flex;align-items:center;justify-content:center;
-  padding:24px 16px;background:#f4f5f7;color:#18181b;
-  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
+  min-height:100vh;min-height:100svh;display:grid;place-items:center;padding:68px 16px 42px;color:var(--ink);
+  background:radial-gradient(ellipse 54% 65% at 37% 44%,var(--wash),transparent),radial-gradient(ellipse 55% 65% at 78% 28%,var(--lilac),transparent),var(--bg);
+  font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;
   -webkit-font-smoothing:antialiased;
 }
-main{width:100%;max-width:380px}
+main{width:100%;max-width:414px}
 .card{
-  width:100%;background:#ffffff;border:1px solid #e4e4e7;border-radius:18px;
-  padding:32px 28px 28px;box-shadow:0 12px 32px rgba(24,24,27,.06);
+  width:100%;background:var(--surface);border:1px solid #93806835;border-radius:26px;
+  padding:32px 34px;box-shadow:0 22px 75px -18px #3a271626;
 }
-.brand{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;letter-spacing:.08em;color:#71717a}
-.brand .dot{width:8px;height:8px;border-radius:9999px;background:#111113}
-h1{margin:18px 0 8px;font-size:22px;line-height:1.3;font-weight:650;letter-spacing:.01em}
-.hint{margin:0 0 22px;font-size:13px;line-height:1.7;color:#71717a}
-label{display:block;margin:0 0 8px;font-size:13px;font-weight:600;color:#3f3f46}
+.brand{display:flex;align-items:center;gap:11px;font-size:15px;font-weight:650;color:var(--ink)}
+.brand svg{width:40px;height:40px;border-radius:14px;box-shadow:0 5px 12px -4px #20171240}
+h1{margin:24px 0 7px;font-size:25px;line-height:1.34;font-weight:640;letter-spacing:-.025em}
+.hint{margin:0 0 22px;font-size:14px;color:var(--muted)}
+label{display:block;margin:0 0 7px;font-size:13px;font-weight:550}
 .field{position:relative;display:flex;align-items:center}
-input{
-  width:100%;height:46px;padding:0 68px 0 14px;border:1px solid #d4d4d8;border-radius:12px;
-  background:#fafafa;font-size:15px;color:#18181b;outline:none;transition:border-color .15s,box-shadow .15s,background .15s;
+#passcode{
+  width:100%;height:48px;padding:0 68px 0 14px;border:1px solid var(--border);border-radius:12px;
+  background:var(--field);font-size:16px;color:var(--ink);outline:none
 }
-input:focus{border-color:#111113;background:#fff;box-shadow:0 0 0 3px rgba(17,17,19,.08)}
-input:disabled{opacity:.6}
-.toggle{
-  position:absolute;right:8px;top:50%;transform:translateY(-50%);
-  height:32px;padding:0 10px;border:0;border-radius:8px;background:transparent;
-  font-size:12px;font-weight:600;color:#52525b;cursor:pointer;
-}
-.toggle:hover{background:#f4f4f5;color:#18181b}
-.toggle:focus-visible{outline:2px solid #111113;outline-offset:1px}
-.error{
-  margin:12px 0 0;padding:10px 12px;border-radius:10px;background:#fef2f2;border:1px solid #fecaca;
-  font-size:13px;line-height:1.6;color:#b91c1c;overflow-wrap:anywhere;
-}
+#passcode:focus{border-color:var(--gold);box-shadow:0 0 0 4px var(--wash)}
+input:disabled{opacity:.65}
+button{font:inherit;font-weight:550;cursor:pointer;border:0}
+.toggle{position:absolute;right:5px;height:38px;padding:0 12px;border-radius:9px;background:transparent;font-size:13px;color:var(--gold)}
+.toggle:hover{background:var(--wash)}
+button:focus-visible,.mode:focus-within{outline:2px solid var(--gold);outline-offset:2px}
+.error{margin:13px 0 0;padding:10px 13px;border-radius:10px;background:var(--alert);font-size:13px;color:var(--error);overflow-wrap:anywhere}
 button.primary{
-  width:100%;height:46px;margin-top:20px;border:0;border-radius:12px;background:#111113;color:#fff;
-  font-size:15px;font-weight:600;cursor:pointer;transition:background .15s,opacity .15s;
+  width:100%;min-height:47px;margin-top:22px;border-radius:13px;background:var(--ink);color:var(--surface);overflow:hidden;position:relative
 }
-button.primary:hover{background:#000}
-button.primary:focus-visible{outline:2px solid #111113;outline-offset:2px}
 button.primary:disabled{cursor:progress;opacity:.65}
-.foot{margin:18px 0 0;font-size:12px;line-height:1.6;color:#a1a1aa;text-align:center;overflow-wrap:anywhere}
-@media (max-width:400px){
-  body{padding:16px 12px}
-  .card{padding:26px 20px 22px;border-radius:16px}
-  h1{font-size:20px}
+.foot{margin:18px 0 0;font-size:13px;color:var(--muted);text-align:center;overflow-wrap:anywhere}
+.mode{position:absolute;right:clamp(16px,3vw,46px);top:16px;display:none;place-items:center;cursor:pointer;border:1px solid #93806835;background:var(--surface);border-radius:50%;width:42px;height:42px}
+@supports selector(:has(*)){.mode{display:grid}}
+#night{position:absolute;inset:0;margin:0;width:100%;height:100%;opacity:0;cursor:pointer}
+.mode svg{width:18px;height:18px;color:var(--muted)}
+.sun,#night:checked + svg .moon{display:none}
+#night:checked + svg .sun{display:block}
+@media(max-width:400px){
+  body{padding:72px 13px 24px}
+  .card{padding:25px 21px;border-radius:20px}
+  h1{font-size:22px}
 }
+@media(prefers-reduced-motion:no-preference){
+  .card{animation:unfold .34s ease-out both}
+  @keyframes unfold{from{transform:perspective(960px) rotateX(-6deg) translateY(8px);opacity:.25}}
+  button{transition:scale .32s cubic-bezier(.2,1.62,.35,1),box-shadow .18s,opacity .2s}
+  #passcode{transition:box-shadow .22s,border-color .22s}
+  button:active:enabled{scale:.97 .94;transition-duration:65ms}
+  .primary:hover:enabled{box-shadow:0 6px 16px -7px #36200f66}
+  .primary:after{content:"";position:absolute;inset:0;background:linear-gradient(110deg,transparent 32%,#e9b97478 50%,transparent 68%);translate:-100% 0}
+  .primary:enabled:is(:hover,:focus-visible):after{translate:100% 0;transition:translate .8s}
+  .mode:focus-within:before,.mode:focus-within:after{visibility:visible}
+  .mode:before,.mode:after{visibility:hidden;content:"";pointer-events:none;position:fixed;z-index:4;inset:0 50% 0 0;
+    backdrop-filter:invert(96%) hue-rotate(180deg);animation:out-left .43s cubic-bezier(.4,0,.2,1) both}
+  .mode:after{inset:0 0 0 50%;animation-name:out-right}
+  .mode:has(:checked):before{animation-name:in-left}
+  .mode:has(:checked):after{animation-name:in-right}
+  @keyframes out-left{from{clip-path:inset(0)}to{clip-path:inset(0 100% 0 0)}}
+  @keyframes in-left{from{clip-path:inset(0)}to{clip-path:inset(0 100% 0 0)}}
+  @keyframes out-right{from{clip-path:inset(0)}to{clip-path:inset(0 0 0 100%)}}
+  @keyframes in-right{from{clip-path:inset(0)}to{clip-path:inset(0 0 0 100%)}}
+}
+@media(forced-colors:active){button,.mode{border:1px solid ButtonText}#passcode:focus{outline:2px solid Highlight}}
 `
 
 /** 渲染登录页 HTML。 */
@@ -162,14 +187,28 @@ export function renderLoginPage(): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow">
-<meta name="color-scheme" content="light">
+<meta name="color-scheme" content="light dark">
 <title>晓灵 · 访问登录</title>
 <style>${PAGE_STYLE}</style>
 </head>
 <body>
+<label class="mode" title="切换当前页明暗">
+  <input id="night" type="checkbox" role="switch" aria-label="当前页深色模式">
+  <svg viewBox="0 0 24 24" aria-hidden="true" stroke="currentColor" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path class="moon" d="M20.7 13.5A9 9 0 0 1 10.7 3.1 9 9 0 1 0 20.7 13.5Z"/>
+    <g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></g>
+  </svg>
+</label>
 <main>
   <section class="card">
-    <div class="brand"><span class="dot" aria-hidden="true"></span><span>晓灵</span></div>
+    <div class="brand">
+      <svg viewBox="0 0 40 40" aria-hidden="true" fill="none">
+        <rect width="40" height="40" fill="#26211f"/>
+        <ellipse cx="20" cy="20" rx="13" ry="6" transform="rotate(-26 20 20)" stroke="#fcf4ea" stroke-width="1.8"/>
+        <circle cx="20" cy="20" r="5.9" fill="#ffc477"/><circle cx="30" cy="12" r="2.1" fill="#fff"/>
+      </svg>
+      <span>晓灵</span>
+    </div>
     <h1>访问登录</h1>
     <p class="hint">请输入访问口令。登录成功后，这台设备在 30 天内无需再次输入。</p>
     <form id="login-form" method="post" action="javascript:void(0)" novalidate>

@@ -626,6 +626,7 @@ function DriveSettingsCard() {
           <label>坚果云邮箱<input className={inputStyle} disabled={busy} name="email" required type="email" defaultValue={account?.email} placeholder="name@example.com" /></label>
           <label>应用密码<input className={inputStyle} disabled={busy} name="password" required type="password" autoComplete="off" placeholder="请勿填写登录密码" /></label>
           <label>默认目录<input className={inputStyle} disabled={busy} name="folder" required defaultValue={account?.defaultFolder ?? JIANGUOYUN_WEBDAV_PRESET.defaultFolder} /></label>
+          <p className="text-xs leading-relaxed">顶层须是已有的同步文件夹。建议用 /我的坚果云/晓灵，或先在坚果云网页端新建 /晓灵。</p>
           {busy ? <p role="status">正在连接坚果云…</p> : feedback}
           <div className="flex justify-end gap-2">
             <button className={BTN_SECONDARY} disabled={busy} value="test">测试连接</button>

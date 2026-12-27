@@ -47,6 +47,8 @@ const png = Buffer.from(encodeRawPdfImageToPng({ width: 8, height: 8, kind: 2, d
 
 it('共用基名、清洗路径、限制长度，并同时避开任一图片扩展名和文字档案', () => {
   const base = '/晓灵/档案/2026-12/2026-12-22_发票_办公显示器'
+  expect(buildPhotoArchivePairPaths({ ...clip, imageExt: 'jpg', baseFolder: '/共享/晓灵/' }))
+    .toEqual({ mdPath: '/共享' + pair.mdPath, imagePath: '/共享' + pair.imagePath })
   expect(pair).toEqual({ mdPath: base + '.md', imagePath: base + '.jpg' })
   for (const ext of ['MD', 'JPG', 'jpeg', 'WEBP', 'gif', 'png']) {
     const result = buildPhotoArchivePairPaths({ ...clip, imageExt: 'png', existingNames: [base + '.' + ext] })
@@ -399,4 +401,16 @@ it('图片真实 HTTP 入口未登录拒绝，登录后才进入会话归属校�
     await app.dispose()
     rmSync(home, { recursive: true, force: true })
   }
+})
+
+it('嵌套专用目录内成对保存原图和档案', async () => {
+  const { svc, files, round, transport } = await harness()
+  svc.upsertDriveAccount({ email: 'clips@example.org', appPassword: 'test-only', defaultFolder: '/共享/资料' })
+  const list = vi.spyOn(transport, 'listDirectory')
+  await round('请保存到坚果云', true)
+  expect(list.mock.calls[0]?.[1]).toContain('/共享/资料/档案/')
+  const ticket = svc.bootstrap().pendingApprovals[0]!
+  expect((await svc.resolveApproval({ ticketId: ticket.id, decision: 'approve' })).executionState).toBe('succeeded')
+  expect(files.size).toBe(2)
+  for (const path of files.keys()) expect(path).toContain('/共享/资料/档案/')
 })

@@ -620,6 +620,8 @@ function thresholdsOf(version: number, content: unknown): ConfigGuardrailThresho
     task_token_max: number('task_token_max'),
     global_token_max: numberOrNull('global_token_max'),
     global_cost_max_usd: numberOrNull('global_cost_max_usd'),
+    ...(thresholds.unpriced_model_cost_policy === 'warn' || thresholds.unpriced_model_cost_policy === 'block'
+      ? { unpriced_model_cost_policy: thresholds.unpriced_model_cost_policy } : {}),
     rate_per_minute: number('rate_per_minute'),
     tool_failure_streak: number('tool_failure_streak'),
     single_request_output_max_tokens: number('single_request_output_max_tokens'),

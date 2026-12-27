@@ -9,6 +9,7 @@
     "./package.json": "./package.json"
   },
   "dependencies": {
+    "@deepseek-ai/dsh-llm-pi-ai": "0.2.1-rc.3",
     "@personal/guardrails": "workspace:*"
   }
 }

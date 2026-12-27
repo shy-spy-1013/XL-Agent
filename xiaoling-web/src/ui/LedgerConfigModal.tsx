@@ -173,7 +173,7 @@ export function LedgerConfigModal({ close }: { close: () => void }) {
         : <p role="status" className="min-h-7 break-all py-1.5 text-xs" style={{ color: 'var(--a-ok-text)' }}>
           {busy ? '正在保存…' : loading ? '正在读取…' : notice}
         </p>}
-      <div key={tab} className="min-h-0 overflow-y-auto overscroll-contain pb-3">
+      <div key={tab} onChangeCapture={clearError} className="min-h-0 overflow-y-auto overscroll-contain pb-3">
         <fieldset className="flex min-w-0 flex-col gap-3" disabled={busy || loading}>
           {tab === '分类管理' ? <Categories save={save} /> : tab === '月度预算' ? <Budgets save={save} /> : <Rules save={save} />}
         </fieldset>

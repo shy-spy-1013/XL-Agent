@@ -2,7 +2,7 @@ import { CLIPPING_CATEGORIES, CLIPPING_KINDS, PHOTO_EXTENSIONS, type PhotoExtens
 
 type Naming = Pick<ClippingInput, 'kind' | 'beijingDate' | 'category' | 'topicSummary'>
 
-export function buildClippingDrivePath(input: Naming & { existingNames?: Iterable<string> }): string {
+export function buildClippingDrivePath(input: Naming & { existingNames?: Iterable<string>; baseFolder?: string }): string {
   const { kind, beijingDate, category } = input
   if (!CLIPPING_KINDS.includes(kind) || !CLIPPING_CATEGORIES.includes(category)
     || !/^\d{4}-\d\d-\d\d$/u.test(beijingDate) || !Number.isFinite(Date.parse(beijingDate))
@@ -16,11 +16,12 @@ export function buildClippingDrivePath(input: Naming & { existingNames?: Iterabl
   const names = new Set(Array.from(input.existingNames ?? [], name => name.split('/').at(-1)!.normalize('NFKC').toLowerCase()))
   let filename = base + '.md'
   for (let i = 2; names.has(filename.toLowerCase()); i++) filename = base + '-' + i + '.md'
-  return '/晓灵/' + (kind === 'photo_archive' ? '档案' : '剪藏') + '/' + beijingDate.slice(0, 7) + '/' + filename
+  const folder = (input.baseFolder ?? '/晓灵').replace(/\/+$/u, '')
+  return folder + '/' + (kind === 'photo_archive' ? '档案' : '剪藏') + '/' + beijingDate.slice(0, 7) + '/' + filename
 }
 
 export function buildPhotoArchivePairPaths(input: Omit<Naming, 'kind'> & {
-  imageExt: PhotoExtension; existingNames?: Iterable<string>
+  imageExt: PhotoExtension; existingNames?: Iterable<string>; baseFolder?: string
 }) {
   if (!PHOTO_EXTENSIONS.includes(input.imageExt)) throw new Error('不支持此图片格式。')
   // 将所有同名图片投影为占用的 .md，统一执行清洗、长度限制和编号。

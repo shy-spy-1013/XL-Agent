@@ -416,6 +416,17 @@ export function CostDashboardView(props: CostDashboardViewProps) {
         ) : (
           <>
             {renderHeader()}
+            {snapshot?.globalCostMaxUsd != null &&
+              (snapshot.unpricedModelCount > 0 || (snapshot.overview.inFlightUnpricedCount ?? 0) > 0) && (
+              <div role="status" data-testid="cost-unpriced-limit-warning"
+                className="a-warn flex flex-wrap items-center gap-2 rounded-xl border px-4 py-3 text-sm">
+                <span>已开启全局费用上限。{snapshot.unpricedModelCostPolicy === 'block'
+                  ? '当前严格拦截未定价模型，填写单价后才能调用。'
+                  : '当前对未定价模型提醒放行，这些调用的费用不会计入上限估算。'}</span>
+                {!readOnly && <button type="button" className="min-h-10 underline underline-offset-4"
+                  onClick={() => setSubpage('prices')}>去「单价与汇率」</button>}
+              </div>
+            )}
 
             {/* 加载态：骨架屏 */}
             {loading && snapshot === null ? (
@@ -486,6 +497,13 @@ export function CostDashboardView(props: CostDashboardViewProps) {
             ) : snapshot !== null ? (
               <div className="space-y-3.5">
                 {/* 1. 四张总览卡（桌面 4 列，390px 手机 2 列） */}
+                {(snapshot.overview.unpricedCalls ?? 0) > 0 && <p className="text-xs">
+                  已计价 {snapshot.overview.pricedCoveragePercent}% · 未定价 {snapshot.overview.unpricedCalls} 次（{snapshot.overview.unpricedTokens} 词元）
+                </p>}
+                {!!snapshot.overview.inFlightTokens && <p className="text-xs">
+                  进行中预留 {snapshot.overview.inFlightTokens} 词元 · 预计 ${((snapshot.overview.inFlightMicroUsd ?? 0) / 1e6).toFixed(4)}
+                  {!!snapshot.overview.inFlightUnpricedCount && `，另有 ${snapshot.overview.inFlightUnpricedCount} 次未定价`}
+                </p>}
                 <div data-testid="cost-overview-tiles" className="grid grid-cols-2 gap-3 md:grid-cols-4">
                   <div data-testid="cost-tile-total" className={cardClass}>
                     <div className={`text-[12.5px] ${mutedClass}`}>{currentPeriodMeta.title}</div>
@@ -870,7 +888,7 @@ export function CostDashboardView(props: CostDashboardViewProps) {
                                 />
                                 <span className="font-medium [overflow-wrap:anywhere]">{modelLabel(row)}</span>
                                 <span className={row.pricingSource === 'unpriced' ? warnBadgeClass : neutralBadgeClass}>
-                                  {pricingSourceLabel(row.pricingSource)}
+                                  {row.pricingBasis === 'builtin_reference' ? <span title={row.priceNote ?? ''}>参考价</span> : pricingSourceLabel(row.pricingSource)}
                                 </span>
                               </div>
                               <div className={`mt-0.5 text-[11px] [overflow-wrap:anywhere] ${subtleClass}`}>{rowKey}</div>

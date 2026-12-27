@@ -31,12 +31,17 @@ export interface DirectUsageHold {
 }
 
 export interface AdmissionPreflightInput {
+  isUnpricedModel?: boolean
   config: GuardrailConfig
   ledger: readonly UsageSumByModel[]
   providerId: string
   modelId: string
   estimateInputTokens: number
   estimateOutputTokens: number
+}
+
+export interface AdmissionPreflightResult {
+  unpricedCostWarning?: string
 }
 
 function clampToken(value: number): number {
@@ -76,7 +81,7 @@ export class GlobalModelAdmissionGuard {
     return total
   }
 
-  preflight(input: AdmissionPreflightInput): void {
+  preflight(input: AdmissionPreflightInput): AdmissionPreflightResult {
     const inTokens = clampToken(input.estimateInputTokens)
     const outTokens = clampToken(input.estimateOutputTokens)
     const requestTokens = inTokens + outTokens
@@ -84,6 +89,15 @@ export class GlobalModelAdmissionGuard {
     const inFlightMicroUsd = this.inFlightMicroUsd(input.config.prices)
     const ledgerMicroUsd = estimateCostMicroUsd(input.ledger, input.config.prices)
     const price = input.config.prices[`${input.providerId}/${input.modelId}`]
+    const policy = input.config.thresholds.unpriced_model_cost_policy ?? 'warn'
+    const isUnpriced = input.isUnpricedModel ?? (price === undefined)
+    const uncovered = input.config.thresholds.global_cost_max_usd !== null && isUnpriced
+    if (uncovered && policy === 'block') {
+      throw new ModelGuardrailError(
+        '全局费用上限已开启，当前模型未填写单价（严格模式已拦截）：请先在「费用 → 单价与汇率」填写单价，或改回提醒放行模式。',
+        'EXIT_GLOBAL_BUDGET_EXCEEDED', 'GLOBAL_BUDGET',
+      )
+    }
     const requestMicroUsd = price === undefined
       ? 0
       : inTokens * price.input_per_mtok_usd + outTokens * price.output_per_mtok_usd
@@ -111,6 +125,9 @@ export class GlobalModelAdmissionGuard {
         'RATE_WINDOW',
       )
     }
+    return uncovered
+      ? { unpricedCostWarning: '已开启全局费用上限，但当前模型未填写单价，本次按提醒放行且未计入金额上限估算。' }
+      : {}
   }
 
   reserve(input: {

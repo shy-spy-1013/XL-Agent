@@ -23,11 +23,18 @@ export interface OfficialModelCatalogEntry {
   readonly cachedPerMtokUsd: number
   readonly cacheWritePerMtokUsd: number
   readonly contextWindow: number | null
+  readonly toolCalling?: boolean
 }
 
 export type OfficialPriceCatalog = ReadonlyMap<string, OfficialModelCatalogEntry>
 
 let cachedCatalog: OfficialPriceCatalog | null = null
+
+let resolved = false
+export function getPiAiCatalogDiagnostics() {
+  const entryCount = loadPiAiPriceCatalog().size
+  return { loaded: entryCount > 0, entryCount, resolved }
+}
 
 export function modelPriceKey(providerId: string, modelId: string): string {
   return `${providerId.trim().toLowerCase()}/${modelId.trim()}`
@@ -54,6 +61,11 @@ function tryResolvePiAiDataDir(fromUrls: readonly string[]): string | null {
       } catch {
         // 继续尝试下一个方式
       }
+      try {
+        const main = req.resolve('@earendil-works/pi-ai')
+        const dir = join(dirname(main), 'providers', 'data')
+        if (existsSync(dir)) return dir
+      } catch { /* 尝试包信息 */ }
       // 方式 2：若未来 pi-ai 开放 package.json 导出则直接解析
       try {
         const pkg = req.resolve('@earendil-works/pi-ai/package.json')
@@ -115,6 +127,7 @@ function parseProviderFile(filePath: string, target: Map<string, OfficialModelCa
           cachedPerMtokUsd: cacheRead,
           cacheWritePerMtokUsd: cacheWrite,
           contextWindow,
+          ...(typeof record.toolCalling === 'boolean' ? { toolCalling: record.toolCalling } : {}),
         })
       }
     }
@@ -126,11 +139,7 @@ export function loadPiAiPriceCatalog(options: { dataDir?: string; forceReload?: 
   if (options.dataDir === undefined && !options.forceReload && cachedCatalog !== null) {
     return cachedCatalog
   }
-  const dataDir = options.dataDir ?? tryResolvePiAiDataDir([
-    import.meta.url,
-    join(process.cwd(), 'apps', 'boot', 'package.json'),
-    join(process.cwd(), 'package.json'),
-  ])
+  const dataDir = options.dataDir ?? tryResolvePiAiDataDir([import.meta.url])
   const catalog = new Map<string, OfficialModelCatalogEntry>()
   if (dataDir !== null && existsSync(dataDir)) {
     let files: string[] = []
@@ -145,6 +154,7 @@ export function loadPiAiPriceCatalog(options: { dataDir?: string; forceReload?: 
     }
   }
   if (options.dataDir === undefined) {
+    resolved = dataDir !== null && existsSync(dataDir)
     cachedCatalog = catalog
   }
   return catalog
@@ -164,8 +174,8 @@ export type ExtendedPriceTable = Readonly<Record<string, ExtendedPriceEntry>>
 /**
  * 解析单个模型的有效单价：
  * 1. 用户配置 `customPrices` 最优先（支持 `billing_mode: 'plan'` 包月套餐或自定义 USD/CNY 单价）；
- * 2. 其次精确匹配 `officialCatalog`（`provider/model`）；
- * 3. 否则返回 `unpriced`（绝不估价）。
+ * 2. DeepSeek 直连优先使用人民币分时价，其他渠道优先匹配本渠道美元目录。
+ * 3. 目录未收录的 DeepSeek 渠道使用人民币参考价，其余保持未定价。
  */
 export function resolveModelPricing(
   providerId: string,
@@ -181,7 +191,7 @@ export function resolveModelPricing(
       return {
         providerId,
         modelId,
-        source: 'plan',
+        source: 'plan', pricingBasis: 'plan',
         inputPerMtokUsd: 0,
         outputPerMtokUsd: 0,
         cachedPerMtokUsd: 0,
@@ -194,7 +204,7 @@ export function resolveModelPricing(
       return {
         providerId,
         modelId,
-        source: 'custom',
+        source: 'custom', pricingBasis: 'custom_override',
         currency: 'CNY',
         inputPerMtokUsd: custom.input_per_mtok_usd,
         outputPerMtokUsd: custom.output_per_mtok_usd,
@@ -207,21 +217,22 @@ export function resolveModelPricing(
     return {
       providerId,
       modelId,
-      source: 'custom',
+      source: 'custom', pricingBasis: 'custom_override',
       currency: 'USD',
       inputPerMtokUsd: custom.input_per_mtok_usd,
       outputPerMtokUsd: custom.output_per_mtok_usd,
       cachedPerMtokUsd: custom.cached_per_mtok_usd,
     }
   }
+  // 官方直连按人民币分时计价，第三方先查本渠道的美元目录。
   const deepseek = deepseekOfficialPrice(providerId, modelId)
-  if (deepseek !== undefined) return deepseek
+  if (providerId.trim().toLowerCase() === 'deepseek' && deepseek) return deepseek
   const official = officialCatalog.get(normKey)
   if (official !== undefined) {
     return {
       providerId,
       modelId,
-      source: 'official',
+      source: 'official', pricingBasis: 'official_api',
       currency: 'USD',
       inputPerMtokUsd: official.inputPerMtokUsd,
       outputPerMtokUsd: official.outputPerMtokUsd,
@@ -229,10 +240,11 @@ export function resolveModelPricing(
       cacheWritePerMtokUsd: official.cacheWritePerMtokUsd,
     }
   }
+  if (deepseek) return deepseek
   return {
     providerId,
     modelId,
-    source: 'unpriced',
+    source: 'unpriced', pricingBasis: 'unpriced',
     inputPerMtokUsd: 0,
     outputPerMtokUsd: 0,
     cachedPerMtokUsd: 0,
@@ -248,6 +260,7 @@ export function buildEffectivePriceTable(
   customPrices: ExtendedPriceTable = {},
   officialCatalog: OfficialPriceCatalog = loadPiAiPriceCatalog(),
   usdToCnyRate: number = 7.2,
+  models: readonly { providerId: string; modelId: string }[] = [],
 ): PriceTable {
   const safeRate = typeof usdToCnyRate === 'number' && Number.isFinite(usdToCnyRate) && usdToCnyRate > 0 ? usdToCnyRate : 7.2
   const merged: PriceTable = {}
@@ -256,6 +269,19 @@ export function buildEffectivePriceTable(
       input_per_mtok_usd: entry.inputPerMtokUsd,
       output_per_mtok_usd: entry.outputPerMtokUsd,
       cached_per_mtok_usd: entry.cachedPerMtokUsd,
+    }
+  }
+  // 与账单同一优先级，预占取高峰价。显式请求也覆盖未收录的渠道别名。
+  const defaults = ['deepseek-flash', 'deepseek-v4-pro'].map(modelId => ({ providerId: 'deepseek', modelId }))
+  for (const { providerId, modelId } of [...defaults, ...officialCatalog.values(), ...models]) {
+    const key = modelPriceKey(providerId, modelId)
+    if (providerId.trim().toLowerCase() !== 'deepseek' && officialCatalog.has(key)) continue
+    const price = deepseekOfficialPrice(providerId, modelId)
+    if (!price) continue
+    merged[key] = {
+      input_per_mtok_usd: price.inputPerMtokCny! / safeRate,
+      output_per_mtok_usd: price.outputPerMtokCny! / safeRate,
+      cached_per_mtok_usd: price.cachedPerMtokCny! / safeRate,
     }
   }
   for (const [key, custom] of Object.entries(customPrices)) {
@@ -281,6 +307,11 @@ export function buildEffectivePriceTable(
         }
     merged[key] = entry
     if (normKey !== key) merged[normKey] = entry
+  }
+  for (const { providerId, modelId } of models) {
+    const key = providerId + '/' + modelId
+    const normalized = merged[modelPriceKey(providerId, modelId)]
+    if (normalized && !merged[key]) merged[key] = normalized
   }
   return merged
 }

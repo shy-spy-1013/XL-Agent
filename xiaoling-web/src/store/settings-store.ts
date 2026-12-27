@@ -9,7 +9,7 @@ import type {
   SettingsGuardrailThresholdsView,
   SettingsOverviewResponse,
 } from '@personal/event-bus/board-contract'
-import type { SetFallbackModelResponse } from '../protocol/failover-contract.ts'
+import type { SetFallbackModelResponse, SetCrossProviderFailoverResponse } from '../protocol/failover-contract.ts'
 import { create } from 'zustand'
 import { rpc, type RpcOutcome } from '../protocol/rpc.ts'
 import { redactSecretText, registerSecretDigests } from '../ui/secret-redaction.ts'
@@ -38,6 +38,7 @@ export interface SettingsStore {
   applyExecution(input: { interactionMode?: string; autonomy?: string }): Promise<boolean>
   selectModel(routeId: string, reasoningMode?: string, sessionId?: string): Promise<boolean>
   setFallbackModel(routeId: string | null, sessionId: string): Promise<SettingsSectionError>
+  setCrossProviderFailover(enabled: boolean, sessionId: string): Promise<SettingsSectionError>
   setWorkspaceRoute(routeId: string, reasoningMode?: string): Promise<boolean>
   saveGuardrail(thresholds: SettingsGuardrailThresholdsView, expectedVersion: number): Promise<boolean>
   approveMemory(assetId: string, expectedVersion?: number, scope?: string): Promise<boolean>
@@ -232,6 +233,26 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
       // 写回执已生效。后续目录读取失败时也保留回执值，避免误导用户再次提交。
       const { fallbackRouteId } = outcome.value
       set(({ catalog }) => ({ catalog: catalog && { ...catalog, fallbackRouteId } }))
+      await get().fetchCatalog()
+      return currentActorSessionId() === sessionId ? null : changed
+    } finally {
+      set({ busy: null })
+    }
+  },
+
+  async setCrossProviderFailover(enabled, sessionId) {
+    const changed = { code: 'session/changed', message: '当前对话已切换，请重新选择。' }
+    if (sessionId !== currentActorSessionId()) return changed
+    if (get().busy !== null) return { code: 'settings/busy', message: '另一项设置正在保存。' }
+    set({ busy: 'fallback' })
+    try {
+      const outcome = await safeRpc<SetCrossProviderFailoverResponse>('bus/setCrossProviderFailover', { enabled, sessionId })
+      if (currentActorSessionId() !== sessionId) return changed
+      if (!outcome.ok) return sanitizeSectionError(failureOf(outcome, 'bus/setCrossProviderFailover'), [])
+      if (!outcome.value?.ok) return { code: 'bus/model-invalid', message: '服务未确认保存。' }
+      // 写回执已生效。后续目录读取失败时也保留回执值，避免误导用户再次提交。
+      const { allowCrossProviderSameModel } = outcome.value
+      set(({ catalog }) => ({ catalog: catalog && { ...catalog, allowCrossProviderSameModel } }))
       await get().fetchCatalog()
       return currentActorSessionId() === sessionId ? null : changed
     } finally {

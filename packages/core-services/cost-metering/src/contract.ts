@@ -4,7 +4,24 @@ export const DEFAULT_USD_TO_CNY_RATE = 7.2
 
 export type PricingSource = 'official' | 'custom' | 'plan' | 'per_image' | 'unpriced'
 
-export interface ModelPriceInfo {
+export interface PriceOrigin {
+  readonly pricingBasis?: 'official_api' | 'builtin_reference' | 'custom_override' | 'plan' | 'per_image' | 'unpriced'
+  readonly referenceProvider?: string
+  readonly priceVerifiedAt?: string
+  readonly priceNote?: string | null
+}
+
+interface PriceCoverage {
+  readonly pricedCalls?: number
+  readonly unpricedCalls?: number
+  readonly unpricedTokens?: number
+  readonly pricedCoveragePercent?: number
+  readonly inFlightTokens?: number
+  readonly inFlightMicroUsd?: number
+  readonly inFlightUnpricedCount?: number
+}
+
+export interface ModelPriceInfo extends PriceOrigin {
   readonly providerId: string
   readonly modelId: string
   readonly source: PricingSource
@@ -84,7 +101,7 @@ export interface ContextThresholdInfo {
   readonly retainTokens: number
 }
 
-export interface ReplyCostDetail {
+export interface ReplyCostDetail extends PriceOrigin {
   /** 会话内轮次序号（与前端 `MessageView.turn` 一一对应）。 */
   readonly turn: number
   readonly providerId: string
@@ -124,7 +141,8 @@ export interface SessionCostBackgroundBreakdown {
   readonly calls: number
 }
 
-export interface SessionCostSummary {
+export interface SessionCostSummary extends PriceCoverage {
+  readonly unpricedCostLimitWarning?: string | null
   /** 当前展示主计费状态（单价 / 包月 / 未定价 / 混合部分可算）。 */
   readonly pricingSource: PricingSource
   /** 本对话累计美元（含后台调用）；无法计价时为 null。 */
@@ -199,7 +217,7 @@ export interface MonthlyBudgetStatus {
   readonly alertTier: MonthlyBudgetAlertTier
 }
 
-export interface CostDashboardOverview {
+export interface CostDashboardOverview extends PriceCoverage {
   readonly totalCostCny: number
   readonly previousPeriodCostCny: number | null
   /** 相对对比期增减百分比（整数，如 -12 表示少 12%，+18 表示多 18%；对比期为 0 时为 null）。 */
@@ -228,7 +246,7 @@ export interface CostDashboardPurposeItem {
   readonly colorToken: string
 }
 
-export interface CostDashboardModelItem {
+export interface CostDashboardModelItem extends PriceOrigin {
   readonly providerId: string
   readonly modelId: string
   readonly modelName: string
@@ -266,7 +284,7 @@ export interface CostDashboardTopSession {
   readonly calls: number
 }
 
-export interface CostPricingModelRow {
+export interface CostPricingModelRow extends PriceOrigin {
   readonly providerId: string
   readonly modelId: string
   readonly modelName: string
@@ -286,6 +304,8 @@ export interface CostPricingModelRow {
 }
 
 export interface CostDashboardSnapshot {
+  readonly unpricedModelCostPolicy?: 'warn' | 'block'
+  readonly globalCostMaxUsd?: number | null
   readonly period: CostDashboardPeriod
   readonly timezone: 'Asia/Shanghai'
   readonly generatedAt: number
@@ -323,6 +343,7 @@ export interface CostModelPriceMutation {
 }
 
 export interface CostSettingsPatch {
+  readonly unpricedModelCostPolicy?: 'warn' | 'block'
   readonly usdToCnyRate?: number
   /** `null` 表示取消月预算；正数表示设置人民币月预算。 */
   readonly monthlyBudgetCny?: number | null
@@ -330,6 +351,7 @@ export interface CostSettingsPatch {
 }
 
 export interface CostSettingsSaveResponse {
+  readonly unpricedModelCostPolicy?: 'warn' | 'block'
   readonly version: number
   readonly previousVersion: number | null
   readonly usdToCnyRate: number

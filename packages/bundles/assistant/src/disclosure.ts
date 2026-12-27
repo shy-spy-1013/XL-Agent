@@ -143,7 +143,8 @@ export function createDisclosure(deps: AssistantToolsDeps, calendar: Calendar | 
           if (!worker && local && guard && isTurnTainted(guard)) return { text: '本轮已读取外部资料，请下一轮单独修改本地日程。' }
           const result = await service.mutate(action === 'create' ? { action, event: patch as EventInput } :
             action === 'update' ? { action, id, patch } : { action, id }, sessionId)
-          if (result.event && worker) worker.onLocalWrite!({ kind: 'calendar', targetId: result.event.id, label: result.event.title })
+          if (result.event && worker) worker.onLocalWrite!({ kind: 'calendar', targetId: result.event.id,
+            expectedVersion: result.event.version, snapshot: { ...result.event }, label: result.event.title })
           return result.ticket ? pending(result.ticket) : { text: JSON.stringify(result.event) }
         },
       })),

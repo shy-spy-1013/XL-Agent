@@ -238,6 +238,9 @@ importers:
   packages/core-services/backup: {}
   packages/core-services/cost-metering:
     dependencies:
+      "@deepseek-ai/dsh-llm-pi-ai":
+        specifier: 0.2.1-rc.3
+        version: 0.2.1-rc.3(8b6c198b758c87f3f3b5ba14e3d56e0a)
       "@personal/guardrails":
         specifier: workspace:*
         version: link:../guardrails

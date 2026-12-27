@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import type { EvalRunSummary } from './summary-gate.ts'
+import { resolveModelPricing } from '../../packages/core-services/cost-metering/src/pi-ai-catalog.ts'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -15,6 +19,7 @@ import { buildErrorCaseResult, isRateLimitErrorMessage, runCasesInWorkerPool } f
 /** See docs/EVAL.md for usage and scoring. */
 
 interface CliArgs {
+  noFailOnError: boolean
   dryRun: boolean
   stubMode: boolean
   excludeHeavy: boolean
@@ -38,6 +43,7 @@ interface CliArgs {
 
 function parseCliArgs(argv: readonly string[]): CliArgs {
   const args: CliArgs = {
+    noFailOnError: false,
     dryRun: false,
     stubMode: process.env.EVAL_STUB_MODE === '1',
     excludeHeavy: false,
@@ -49,6 +55,7 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i]
     if (token === '--dry-run') args.dryRun = true
+    else if (token === '--no-fail-on-error') args.noFailOnError = true
     else if (token === '--stub') args.stubMode = true
     else if (token === '--exclude-heavy') args.excludeHeavy = true
     else if (token === '--tier') {
@@ -459,6 +466,82 @@ ${pendingCasesCount > 0 ? `<div class="card"><div>待判</div><div class="v" sty
   process.stdout.write(`- 多轮稳定性汇总（HTML）：${multiHtmlPath}\n- 多轮稳定性汇总（MD）：${multiMdPath}\n- 多轮稳定性汇总（JSON）：${multiJsonPath}\n`)
 }
 
+function revision() {
+  const git = (...args: string[]) => execFileSync('git', args, {
+    cwd: import.meta.dirname, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim()
+  try { return { gitCommit: git('rev-parse', 'HEAD'), dirty: !!git('status', '--porcelain') } }
+  catch { return { gitCommit: 'unknown', dirty: true } }
+}
+
+function writeSummary(artifact: EvalRunArtifact, dir: string, root: string, allowFailures: boolean, grades?: JudgeVerdictFile) {
+  const { results, mode, runId, excludedHeavy } = artifact
+  const ids = results.map(r => r.caseId).sort()
+  const unique = new Set(ids)
+  const expected = artifact.expectedCaseIds ?? ids
+  const suite = artifact.experimentConfig?.suiteTag
+  const gitCommit = artifact.codeRevision?.gitCommit
+  if (![runId, artifact.parentRunId].every(id => id === undefined || /^[a-zA-Z0-9_.-]{1,128}$/u.test(id))
+    || runId === '.' || runId === '..') throw new Error('运行标识无效')
+  const errorsByCode: Record<string, number> = {}
+  const usage = { inputTokens: 0, outputTokens: 0, estimatedCny: 0, callCount: 0, unknownPricingCalls: 0 }
+  const suitesBreakdown = { regression: 0, capability: 0, new: 0, hard: 0 }
+  const codeChecks = { passed: 0, failed: 0, errored: 0 }
+  const judge = { rubricRequiredCases: 0, judgedCases: 0, passed: 0, failed: 0, pendingCases: 0,
+    verdictRunIdMatched: grades?.runId === runId }
+  for (const row of results) {
+    suitesBreakdown[row.suite]++
+    if (row.error !== undefined) {
+      codeChecks.errored++
+      const code = /\b(?:EPERM|EACCES|ENOENT|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|429|503|TIMEOUT)\b/u.exec(row.error)?.[0] ?? 'OTHER'
+      errorsByCode[code] = (errorsByCode[code] ?? 0) + 1
+    } else if (row.allCodeChecksPassed) codeChecks.passed++
+    else codeChecks.failed++
+    if (row.rubric.length) {
+      judge.rubricRequiredCases++
+      const verdict = grades?.verdicts[row.caseId]
+      if (!verdict || !judge.verdictRunIdMatched) judge.pendingCases++
+      else {
+        judge.judgedCases++
+        if (verdict.allPassed) judge.passed++
+        else judge.failed++
+      }
+    }
+    const u = row.usage
+    usage.inputTokens += u.inputTokens
+    usage.outputTokens += u.outputTokens
+    usage.estimatedCny += u.estimatedCny
+    usage.callCount += u.callCount
+    usage.unknownPricingCalls += u.unknownPricingCalls ??
+      (resolveModelPricing(row.providerId, row.modelId).source === 'unpriced' ? u.callCount : 0)
+  }
+  const summary: EvalRunSummary = {
+    schemaVersion: 1, runId, mode, excludedHeavy,
+    suite: suite && ['default', 'regression', 'capability', 'material-ab', 'v2', 'new', 'hard', 'all'].includes(suite)
+      ? suite : 'default',
+    tier: artifact.experimentConfig?.tier ?? (excludedHeavy ? 'standard' : 'full'),
+    codeRevision: { gitCommit: gitCommit && /^[a-f0-9]{40,64}$/u.test(gitCommit) ? gitCommit : 'unknown',
+      dirty: artifact.codeRevision?.dirty !== false },
+    expectedCaseCount: expected.length,
+    caseIdsDigest: createHash('sha256').update(JSON.stringify(ids)).digest('hex'),
+    duplicateCaseIdsCount: ids.length - unique.size,
+    missingExpectedCaseCount: expected.filter(id => !unique.has(id)).length,
+    execution: { executed: ids.length, errorCount: codeChecks.errored, errorsByCode },
+    codeChecks, independentJudge: judge, manualBlindReview: { status: 'pending' },
+    rerun: artifact.parentRunId ? { isRerun: true, parentRunId: artifact.parentRunId } : { isRerun: false },
+    usage, suitesBreakdown,
+  }
+  const json = JSON.stringify(summary, null, 2) + '\n'
+  writeFileSync(join(dir, 'summary.json'), json)
+  const latest = join(root, 'latest-summary.json')
+  if (!grades || !existsSync(latest) || readJsonFile<EvalRunSummary>(latest).runId === runId) writeFileSync(latest, json)
+  console.log('模式 | 执行异常 | 硬判通过 | 待独立复判')
+  console.log([mode, codeChecks.errored, codeChecks.passed + '/' + ids.length, judge.pendingCases].join(' | '))
+  if (!allowFailures && (codeChecks.errored || codeChecks.failed || summary.missingExpectedCaseCount || summary.duplicateCaseIdsCount)) {
+    process.exitCode = 1
+  }
+}
+
 async function main(): Promise<void> {
   const args = parseCliArgs(process.argv.slice(2))
 
@@ -509,6 +592,7 @@ async function main(): Promise<void> {
       throw new Error(`找不到运行结果文件: ${runPath}`)
     }
     const artifact = readRunArtifactFile(runPath, '--run')
+    if (!/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127}$/u.test(artifact.runId)) throw new Error('运行标识无效')
     const rawVerdictFile = readJsonFile<JudgeVerdictFile>(args.mergeGradesPath)
     const verdictFile = validateJudgeVerdictFile(artifact, rawVerdictFile, { requireCompleteRubric: true })
     const base = readBaseline(args.baselinePath, args.baselineGradesPath)
@@ -530,11 +614,15 @@ async function main(): Promise<void> {
       writeFileSync(join(runSpecificDir, 'grades.json'), JSON.stringify(verdictFile, null, 2), 'utf8')
     }
     const root = basename(runPath) === 'run.json' ? dirname(runSpecificDir) : runSpecificDir
+    const dir = basename(runPath) === 'run.json' ? runSpecificDir : join(root, artifact.runId)
+    if (dirname(resolve(dir)) !== resolve(root)) throw new Error('运行目录无效')
+    mkdirSync(dir, { recursive: true })
+    writeSummary(artifact, dir, root, args.noFailOnError, verdictFile)
     if (artifact.experimentConfig?.batchId !== undefined && basename(runSpecificDir) === artifact.runId) {
       writeMultiRunSummary(root, artifact.experimentConfig.batchId)
     }
     if (basename(runSpecificDir) === artifact.runId || basename(runPath) === 'latest-run.json') {
-      const dashboardRoot = !args.explicitOutDir && (basename(root) === 'material-ab' || basename(root) === 'v2-core' || basename(root) === 'full-51') ? dirname(root) : root
+      const dashboardRoot = !args.explicitOutDir && (basename(root) === 'material-ab' || basename(root) === 'v2-core' || /^(?:full-\d+|regression-\d+|v3-new|hard-challenge)$/u.test(basename(root))) ? dirname(root) : root
       await showDashboard(dashboardRoot, artifact)
     }
     process.stdout.write(`已校验并合并 评审人结果，生成成绩单：${outHtml}\n`)
@@ -577,6 +665,7 @@ async function main(): Promise<void> {
               : args.outDir
 
   const realConfig = args.stubMode ? undefined : resolveRealModelConfigFromEnv(mergeEvalEnvWithLocalFile(process.env))
+  const codeRevision = revision()
   const retentionRuns = args.abRetentionList ?? [args.materialRetentionTurns]
   const totalPasses = args.runs * retentionRuns.length
   const batchStamp = new Date().toISOString().replace(/[:.]/gu, '-').slice(0, 19)
@@ -591,7 +680,7 @@ async function main(): Promise<void> {
       if (totalPasses > 1) {
         process.stdout.write(`\n=== [${globalPassIdx}/${totalPasses}] 第 ${runIdx}/${args.runs} 轮 · ASSISTANT_MATERIAL_KEEP_ROUNDS=${String(retentionTurns ?? 'default')} (materialRetentionTurns=${String(retentionTurns ?? 'default')}) ===\n`)
       }
-      const baseStamp = new Date().toISOString().replace(/[:.]/gu, '-').slice(0, 19)
+      const baseStamp = new Date().toISOString().replace(/[:.]/gu, '-').slice(0, 23)
       const suffixParts: string[] = []
       if (args.runs > 1) suffixParts.push(`r${runIdx}of${args.runs}`)
       if (retentionTurns !== undefined && retentionRuns.length > 1) suffixParts.push(`ret${retentionTurns}`)
@@ -679,9 +768,9 @@ async function main(): Promise<void> {
       }
     }
 
-    const experimentConfig = (args.tier !== undefined || isFullAllRun || isMaterialExtensionRun || isV2Run || retentionTurns !== undefined || args.compactionSoftTokens !== undefined || args.runs > 1)
+    const experimentConfig = (args.tier !== undefined || args.suite !== undefined || isFullAllRun || isMaterialExtensionRun || isV2Run || isRegRun || isHardRun || isNewRun || retentionTurns !== undefined || args.compactionSoftTokens !== undefined || args.runs > 1)
       ? {
-          ...(args.suite === undefined ? {} : { suiteTag: args.suite }),
+          suiteTag: args.suite ?? (isNewRun ? 'new' : isHardRun ? 'hard' : isMaterialExtensionRun ? 'material-ab' : isV2Run ? 'v2' : 'default'),
           ...(args.tier === undefined ? {} : { tier: args.tier }),
           ...(retentionTurns === undefined ? {} : { materialRetentionTurns: retentionTurns }),
           ...(args.compactionSoftTokens === undefined ? {} : { compactionSoftTokens: args.compactionSoftTokens }),
@@ -690,7 +779,9 @@ async function main(): Promise<void> {
       : undefined
 
     const artifact: EvalRunArtifact = {
-      runId,
+      runId, codeRevision,
+      expectedCaseIds: args.caseIds ?? selected.map(c => c.id),
+      ...(runIdx > 1 ? { parentRunId: abArtifacts[abArtifacts.length - retentionRuns.length]?.artifact.runId } : {}),
       createdAt: new Date().toISOString(),
       mode: args.stubMode ? 'stub' : 'real',
       providerId: args.stubMode ? 'stub' : realConfig!.providerId,
@@ -718,9 +809,10 @@ async function main(): Promise<void> {
     writeFileSync(join(effectiveOutDir, 'latest-judge-packet.json'), JSON.stringify(judgePacket, null, 2), 'utf8')
     writeFileSync(join(effectiveOutDir, 'latest-report.html'), html, 'utf8')
 
-    const dashboardRoot = !args.explicitOutDir && (isFullAllRun || isMaterialExtensionRun || isV2Run) ? args.outDir : effectiveOutDir
+    writeSummary(artifact, runDir, effectiveOutDir, args.noFailOnError)
+    const dashboardRoot = !args.explicitOutDir && (isFullAllRun || isMaterialExtensionRun || isV2Run || isRegRun || isNewRun || isHardRun) ? args.outDir : effectiveOutDir
     await showDashboard(dashboardRoot, artifact)
-    const codePassCount = results.filter((r) => r.allCodeChecksPassed).length
+    const codePassCount = results.filter((r) => r.error === undefined && r.allCodeChecksPassed).length
     const totalCost = results.reduce((sum, r) => sum + r.usage.estimatedCny, 0)
     process.stdout.write([
       '',

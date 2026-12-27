@@ -86,7 +86,7 @@ describe('@personal/cost-metering 单价、缓存口径、归因与上下文占�
       effective,
     )
     expect(est.coverage).toBe('exact')
-    expect(est.usd).toBeCloseTo(0.3 + 1.2 + 0.006, 6)
+    expect(est.usd).toBeCloseTo((2 + 8 + 0.04) / 7.2, 6)
   })
 
   it('⑥ 读入与缓存命中互斥计费（不重复按读入单价算缓存命中）且精确算出缓存节省', () => {

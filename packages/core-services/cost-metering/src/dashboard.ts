@@ -131,6 +131,12 @@ function canonicalPurposeOf(rawPurposeKey: string): CanonicalPurposeMeta {
   }
 }
 
+export function priceOrigin(price: ModelPriceInfo, source = price.source) {
+  if (source === 'per_image') return { pricingBasis: 'per_image' as const }
+  const { pricingBasis, referenceProvider, priceVerifiedAt, priceNote } = price
+  return { pricingBasis, referenceProvider, priceVerifiedAt, priceNote }
+}
+
 interface BucketCostResult {
   readonly costMicroCny: number
   readonly cacheSavedMicroCny: number
@@ -272,6 +278,9 @@ export function buildCostDashboardSnapshot(input: BuildCostDashboardInput): Cost
   let totalCacheSavedMicroCny = 0
   let totalCalls = 0
   let backgroundCalls = 0
+  let pricedCalls = 0
+  let unpricedCalls = 0
+  let unpricedTokens = 0
   let totalInputUnCached = 0
   let totalCached = 0
 
@@ -319,6 +328,11 @@ export function buildCostDashboardSnapshot(input: BuildCostDashboardInput): Cost
     const mKey = `${bucket.providerId}/${bucket.modelId}`
 
     totalCalls += bucket.entryCount
+    if (billed.billablePriced) pricedCalls += bucket.entryCount
+    if (billed.pricingSource === 'unpriced') {
+      unpricedCalls += bucket.entryCount
+      unpricedTokens += rowTokens
+    }
     if (purposeMeta.isBackground) backgroundCalls += bucket.entryCount
     totalInputUnCached += Math.max(0, bucket.inputTokens)
     totalCached += Math.max(0, bucket.cachedTokens)
@@ -424,6 +438,7 @@ export function buildCostDashboardSnapshot(input: BuildCostDashboardInput): Cost
       modelId: acc.modelId,
       modelName: acc.modelName,
       pricingSource: acc.pricingSource,
+      ...priceOrigin(input.resolvePrice(acc.providerId, acc.modelId), acc.pricingSource),
       costCny,
       sharePercent: costCny !== null && totalCostMicroCny > 0 ? Math.round((acc.costMicroCny / totalCostMicroCny) * 100) : null,
       inputTokens: acc.inputTokens,
@@ -574,6 +589,7 @@ export function buildCostDashboardSnapshot(input: BuildCostDashboardInput): Cost
       modelName,
       isCustomModel,
       pricingSource: resolved.source,
+      ...priceOrigin(resolved),
       currency,
       inputPerMtokCny,
       outputPerMtokCny,
@@ -583,7 +599,7 @@ export function buildCostDashboardSnapshot(input: BuildCostDashboardInput): Cost
       cachedPerMtokUsd,
       perImageUsd,
       hasOverride: custom !== undefined,
-      priceNote: resolved.offPeak !== undefined ? DEEPSEEK_PEAK_NOTE : null,
+      priceNote: resolved.priceNote ?? (resolved.offPeak !== undefined ? DEEPSEEK_PEAK_NOTE : null),
     })
   }
 
@@ -628,6 +644,8 @@ export function buildCostDashboardSnapshot(input: BuildCostDashboardInput): Cost
     usdToCnyRate: rate,
     hasAnyRecords,
     overview: {
+      pricedCalls, unpricedCalls, unpricedTokens,
+      pricedCoveragePercent: totalCalls ? Math.round(100 * pricedCalls / totalCalls) : 0,
       totalCostCny,
       previousPeriodCostCny,
       deltaPercent,

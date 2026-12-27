@@ -37,7 +37,7 @@ function Todos({ edit }: { edit: (value: Editor) => void }) {
   }
   return <>
     <form onSubmit={event => { event.preventDefault(); void add() }}>
-      <fieldset disabled={busy || loading} className={card + ' flex min-w-0 flex-wrap items-center gap-2 p-3'}>
+      <fieldset disabled={busy || loading} className={card + ' xl-quick-todo flex min-w-0 flex-wrap items-center gap-2 p-3'}>
         <input className={field + ' basis-full'} aria-label="新待办" maxLength={120}
           placeholder="接下来要做什么？" value={title} onChange={e => setTitle(e.target.value)} />
         <input className={field + ' flex-1'} type="date" aria-label="截止日期" value={dueDate}
@@ -127,7 +127,7 @@ function Ledger({ edit }: { edit: (value: Editor) => void }) {
     edit({ type: 'ledger', row })
   }
   return <>
-    <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className="xl-ledger-month">
       <div className="flex items-center gap-1">
         <button className={icon} aria-label="上个月" disabled={loading || busy || month === '0001-01'}
           onClick={() => void load(moveMonth(month, -1))}>{shellIcon('chevron-left','size-4')}</button>
@@ -135,14 +135,13 @@ function Ledger({ edit }: { edit: (value: Editor) => void }) {
         <button className={icon} aria-label="下个月" disabled={loading || busy || month === '9999-12'}
           onClick={() => void load(moveMonth(month, 1))}>{shellIcon('chevron-right','size-4')}</button>
       </div>
-      <button className={BTN + ' a-primary sm:hidden'} disabled={busy || loading || !summary} onClick={() => open()}>{shellIcon('plus','size-4')}记一笔</button>
-      <fieldset className="flex min-w-0 flex-wrap gap-1.5 max-sm:w-full max-sm:[&>button]:flex-1 max-sm:[&>button]:whitespace-nowrap" disabled={busy || loading || !summary}>
+      <button className={BTN + ' a-primary'} disabled={busy || loading || !summary} onClick={() => open()}>{shellIcon('plus','size-4')}记一笔</button>
+      <fieldset className="xl-ledger-actions" disabled={busy || loading || !summary}>
         <button className="a-surface-2 a-hover min-h-10 rounded-xl px-2 text-sm font-medium sm:px-3"
           onClick={() => { setConfig(true); setNotice(''); setFilter('') }}>分类与预算</button>
         {(['report','import','export'] as const).map((p,i) =>
           <button className="a-surface-2 a-hover min-h-10 rounded-xl px-2.5 text-sm font-medium sm:px-3" key={p}
             data-testid={`ledger-${p}-btn`} onClick={() => { setPanel(p); setNotice('') }}>{['可视化报表','导入','导出'][i]}</button>)}
-        <button className={BTN + ' max-sm:hidden a-primary'} onClick={() => open()}>{shellIcon('plus','size-4')}记一笔</button>
       </fieldset>
       {config && <LedgerConfigModal close={() => setConfig(false)} />}
       {panel && <LedgerFiles initial={panel} close={message => {

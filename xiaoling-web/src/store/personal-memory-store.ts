@@ -13,6 +13,7 @@ export const PERSONAL_MEMORY_COMMANDS = [
   'bus/personalMemoryList',
   'bus/personalMemorySave',
   'bus/personalMemoryArchive',
+  'bus/personalMemoryPurge',
   'bus/personalMemoryRestore',
   'bus/personalMemoryUnpin',
   'bus/personalMemoryUndoMerge',
@@ -46,6 +47,10 @@ interface PersonalMemoryState {
   items: PersonalMemoryItemView[]
   pinnedCount: number
   pinnedLimit: number
+  pinnedFullCount: number | null
+  pinnedIndexCount: number
+  pinnedOmittedCount: number
+  coreCharBudget: number | null
   autoExtractEnabled: boolean
   loading: boolean
   error: string | null
@@ -59,6 +64,7 @@ interface PersonalMemoryState {
   save(input: PersonalMemorySaveRequest): Promise<boolean>
   /** 软删；传 `restoreId` = 撤销「更新」（同事务恢复被替代的旧条）。 */
   archive(id: string, restoreId?: string | null): Promise<boolean>
+  purge(id: string): Promise<boolean>
   restore(id: string): Promise<boolean>
   unpin(id: string): Promise<boolean>
   undoMerge(id: string): Promise<boolean>
@@ -86,6 +92,10 @@ export const usePersonalMemoryStore = create<PersonalMemoryState>((set, get) => 
   items: [],
   pinnedCount: 0,
   pinnedLimit: 20,
+  pinnedFullCount: null,
+  pinnedIndexCount: 0,
+  pinnedOmittedCount: 0,
+  coreCharBudget: null,
   autoExtractEnabled: true,
   loading: false,
   error: null,
@@ -120,6 +130,10 @@ export const usePersonalMemoryStore = create<PersonalMemoryState>((set, get) => 
         items: value.items,
         pinnedCount: value.pinnedCount,
         pinnedLimit: value.pinnedLimit,
+        pinnedFullCount: value.pinnedFullCount ?? null,
+        pinnedIndexCount: value.pinnedIndexCount ?? 0,
+        pinnedOmittedCount: value.pinnedOmittedCount ?? 0,
+        coreCharBudget: value.coreCharBudget ?? null,
         autoExtractEnabled: value.settings.autoExtractEnabled,
         error: null,
       })
@@ -177,13 +191,32 @@ export const usePersonalMemoryStore = create<PersonalMemoryState>((set, get) => 
       set({
         notice: {
           kind: 'ok',
-          text: restoreId === undefined || restoreId === null || restoreId.length === 0 ? '已删除这条记忆' : '已撤销更新，旧版本已恢复',
+          text: restoreId === undefined || restoreId === null || restoreId.length === 0 ? '已移出记忆，可撤销' : '已撤销更新，旧版本已恢复',
           undoId: id,
         },
       })
       return true
     } catch (error) {
       set({ notice: { kind: 'error', text: errorTextOf(error, '删除没有发出去，请检查网络后重试') } })
+      return false
+    } finally {
+      set({ busy: null })
+    }
+  },
+
+  async purge(id) {
+    set({ busy: `purge:${id}`, notice: null })
+    try {
+      const result = await rpc<PersonalMemoryMutationResponse>('bus/personalMemoryPurge', { memoryId: id })
+      if (!result.ok || !result.value.ok) {
+        set({ notice: { kind: 'error', text: result.ok ? result.value.message : result.error?.message ?? '彻底清除失败' } })
+        return false
+      }
+      await get().load()
+      set({ notice: { kind: 'ok', text: result.value.message || '已彻底清除，无法撤销' } })
+      return true
+    } catch (error) {
+      set({ notice: { kind: 'error', text: errorTextOf(error, '彻底清除没有发出去，请检查网络后重试') } })
       return false
     } finally {
       set({ busy: null })

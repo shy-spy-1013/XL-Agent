@@ -22,3 +22,25 @@ jobs:
       - run: pnpm test
       - run: pnpm eval:memory -- --suite all --dry-run
       - run: cp .env.example .env && docker compose --profile multi-user config --quiet
+      - name: Catalog from repository and temporary directory
+        run: |
+          export CATALOG="$PWD/packages/core-services/cost-metering/src/pi-ai-catalog.ts"
+          unset NODE_PATH
+          for dir in "$PWD" /tmp; do
+            cd "$dir"
+            node --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          const { getPiAiCatalogDiagnostics, resolveModelPricing } = await import(process.env.CATALOG)
+          assert.ok(getPiAiCatalogDiagnostics().entryCount > 0)
+          assert.equal(resolveModelPricing('openai','gpt-4o').source, 'official')
+          const custom = { input_per_mtok_usd: 42, output_per_mtok_usd: 17, cached_per_mtok_usd: 3 }
+          assert.equal(resolveModelPricing('openai','gpt-4o',{'openai/gpt-4o':custom}).inputPerMtokUsd,42)
+          assert.equal(resolveModelPricing('unlisted','no-such-model').source,'unpriced')
+          JS
+          done
+      - name: Isolated stub evaluation and summary gate
+        run: |
+          echo 'stub only'
+          out="$(mktemp -d)"
+          pnpm eval:memory --suite all --stub --out-dir "$out" >"$out/stub.log" 2>&1
+          pnpm eval:gate --summary "$out/latest-summary.json" --expected-mode stub --expected-suite all --expected-tier full --require-zero-errors --require-code-pass

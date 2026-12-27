@@ -45,6 +45,7 @@ export function formatYuanFromCents(cents: number): string {
 export type TodoStatus = 'open' | 'done'
 export type TodoPriority = 'normal' | 'high'
 export interface TodoItemView {
+  version?: number
   id: string
   title: string
   notes: string
@@ -61,6 +62,7 @@ export const EXPENSE_CATEGORIES = ['餐饮', '交通', '购物', '居家', '医�
 export const INCOME_CATEGORIES = ['工资', '奖金', '报销', '理财', '人情', '其他'] as const
 
 export interface LedgerEntryView {
+  version?: number
   id: string
   kind: LedgerKind
   amountCents: number

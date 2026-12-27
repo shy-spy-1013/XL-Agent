@@ -54,7 +54,7 @@ export const FRIEND_BUS_ENDPOINTS: ReadonlySet<string> = new Set([
   // 生成文件
   'bus/sessionFilesList', 'bus/sessionFilePreview',
   // 个人记忆与记忆草案
-  'bus/personalMemoryList', 'bus/personalMemorySave', 'bus/personalMemoryArchive',
+  'bus/personalMemoryList', 'bus/personalMemorySave', 'bus/personalMemoryArchive', 'bus/personalMemoryPurge',
   'bus/personalMemoryRestore', 'bus/personalMemoryUnpin', 'bus/personalMemoryUndoMerge', 'bus/personalMemoryExport', 'bus/personalMemorySettings',
   'bus/memoryList', 'bus/memoryApprove', 'bus/memoryReject',
   // 晓灵定时提醒（23a）
@@ -111,7 +111,7 @@ export const FRIEND_BUS_ENDPOINTS: ReadonlySet<string> = new Set([
   'bus/assistantConnectorsResolveApproval', 'bus/assistantConnectorsUndoApproval',
   'bus/costDashboard',
   // 模型与朋友自带 API（只放行受守卫约束的读写与测试连接；modelRouteSet 等工作区配置仍禁止）
-  'bus/modelCatalog', 'bus/setFallbackModel', 'bus/modelSelect', 'bus/providerList',
+  'bus/modelCatalog', 'bus/setFallbackModel', 'bus/setCrossProviderFailover', 'bus/modelSelect', 'bus/providerList',
   'bus/providerCreate', 'bus/providerUpdate', 'bus/providerRemove', 'bus/providerHealth',
   'bus/credentialWrite', 'bus/credentialDescribe',
   'bus/settingsOverview',

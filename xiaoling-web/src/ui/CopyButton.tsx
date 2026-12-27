@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { copyText } from './clipboard.ts'
+import { copyRichText, copyText } from './clipboard.ts'
 import { shellIcon } from './icons.ts'
 
 /**
@@ -8,6 +8,7 @@ import { shellIcon } from './icons.ts'
  * 反馈计时器在卸载时清理；复制失败显示「复制失败」，不假装成功。
  */
 export function CopyButton(props: {
+  rich?: boolean
   text: string
   testId: string
   label?: string
@@ -23,14 +24,14 @@ export function CopyButton(props: {
   }, [])
 
   const onClick = useCallback(async (): Promise<void> => {
-    const ok = await copyText(props.text)
+    const ok = await (props.rich ? copyRichText : copyText)(props.text)
     setState(ok ? 'copied' : 'failed')
     if (timerRef.current !== null) clearTimeout(timerRef.current)
     timerRef.current = setTimeout(() => {
       timerRef.current = null
       setState('idle')
     }, 1_800)
-  }, [props.text])
+  }, [props.text, props.rich])
 
   const idleLabel = props.label ?? '复制'
   const copiedLabel = props.copiedLabel ?? '已复制'

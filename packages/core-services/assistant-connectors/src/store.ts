@@ -498,6 +498,8 @@ export interface StoredApprovalPayload {
   readonly localAction?: LocalActionApprovalPlan
   readonly externalWrite?: ExternalWritePreview
   readonly driveDraft?: {
+    sourceStat?: import('./contract.ts').DriveFileStat
+    targetStat?: import('./contract.ts').DriveFileStat
     clipping?: ClippingInput; content?: string; hash?: string; sourceVersion?: string; targetVersion?: string
     imageAttachment?: { attachmentId: string; ext: PhotoExtension; sha256: string; imagePath: string; bytes: number }
   }

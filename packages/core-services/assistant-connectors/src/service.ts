@@ -4,8 +4,8 @@ import {
 } from '@personal/assistant-clippings'
 import { createHash, randomInt, randomUUID } from 'node:crypto'
 import {
-  DRIVE_TRASH, MAX_DRIVE_BYTES, JIANGUOYUN_WEBDAV_PRESET, normalizeDrivePath, isInsideDriveSafeFolder, wrapExternalUntrustedData,
-  type CloudDriveAccountView, type UpsertCloudDriveAccountInput, type CloudDriveTestResult, type CloudDriveReadResult, type ExternalWritePreview,
+  DRIVE_TRASH, resolveDriveTrashDir, MAX_DRIVE_BYTES, JIANGUOYUN_WEBDAV_PRESET, normalizeDrivePath, isInsideDriveSafeFolder, wrapExternalUntrustedData,
+  type CloudDriveEntry, type DriveFileStat, type CloudDriveAccountView, type UpsertCloudDriveAccountInput, type CloudDriveTestResult, type CloudDriveReadResult, type ExternalWritePreview,
   DEFAULT_APPROVAL_TTL_MS,
   DEFAULT_TASK_APPROVAL_TTL_MS,
   findEmailPreset,
@@ -29,8 +29,18 @@ import { remoteMcp } from './mcp-remote.ts'
 import type { ExtensionInput, RemoteTool } from './contract.ts'
 import { externalUrl, validateExternalHost } from './ssrf.ts'
 import { evaluateConnectorAction, isTurnTainted, type TurnApprovalGuardState } from './approval-policy.ts'
-import { WebDavCloudDriveTransport, checkDriveFile, driveStatus, type CloudDriveTransport, type DriveCredentials } from './drive-client.ts'
+import { WebDavCloudDriveTransport, checkDriveFile, driveStatus, isDriveAuthFailure, type CloudDriveTransport, type DriveCredentials } from './drive-client.ts'
 import { type StoredApprovalPayload, AssistantApprovalsStore, AssistantConnectorsStore, identityHash, emailSecretRef } from './store.ts'
+
+const changedDriveFile = '网盘文件已变化，保留现版本，请重新确认。'
+const driveStat = ({ size, etag, modified }: CloudDriveEntry): DriveFileStat => ({ size, etag, modified })
+
+function verifyDriveVersion(entry: CloudDriveEntry | null, digest?: string, stat?: DriveFileStat) {
+  if ((entry ? digestOf(entry) : undefined) !== digest || (stat && (!entry ||
+      entry.size !== stat.size || entry.etag !== stat.etag || entry.modified !== stat.modified))) {
+    throw new AssistantConnectorError(changedDriveFile)
+  }
+}
 
 export class AssistantConnectorError extends Error {
   readonly code: string
@@ -511,12 +521,19 @@ export class AssistantConnectorsService implements AssistantConnectorsRpcPort {
   }
 
   private driveError(account: CloudDriveAccountView | undefined, error: unknown, testing = false) {
-    if (error instanceof AssistantConnectorError) return error
-    const auth = isAuthFailureError(error)
-    const message = auth ? '坚果云应用密码失效，请重新连接。' : '坚果云暂时无法完成操作，请核对路径和连接。'
-    if (account && (auth || testing) &&
-        this.listDriveAccounts().some(d => d.id === account.id && d.accountEpoch === account.accountEpoch)) {
-      this.store.saveDrive({ ...account, status: auth ? 'auth_expired' : 'error', lastErrorFriendly: message, lastErrorTech: null })
+    const auth = isDriveAuthFailure(error)
+    if (error instanceof AssistantConnectorError && !auth) return error
+    const status = driveStatus(error)
+    const message = auth ? '坚果云应用密码失效，请重新连接。'
+      : status === 403 ? '坚果云拒绝访问，请检查顶层同步文件夹和写入权限，或稍后再试。'
+      : status === 409 ? '目录不存在或有同名文件，请检查上级文件夹和目标名称。'
+      : status === 429 ? '坚果云访问过于频繁，请稍后再试。'
+      : status === 404 ? '坚果云找不到文件或目录，请核对路径。'
+      : '坚果云暂时无法完成操作，请核对路径和连接。'
+    const latest = account && this.listDriveAccounts().find(d => d.id === account.id && d.accountEpoch === account.accountEpoch)
+    if (latest && (testing || auth || latest.status === 'connected')) {
+      this.store.saveDrive({ ...latest, status: auth ? 'auth_expired' : testing ? 'error' : latest.status,
+        lastErrorFriendly: message, lastErrorTech: status ? 'HTTP ' + status : auth ? 'EAUTH' : 'DRIVE_ERROR' })
     }
     return new AssistantConnectorError(message, auth ? 'auth_expired' : 'drive_error')
   }
@@ -524,13 +541,38 @@ export class AssistantConnectorsService implements AssistantConnectorsRpcPort {
   async testDriveAccount(input: { id?: string; draft?: UpsertCloudDriveAccountInput }): Promise<CloudDriveTestResult> {
     const account = input.draft ? undefined : this.listDriveAccounts().find(a => a.id === input.id)
     try {
-      const c = input.draft ? this.prepareDrive(input.draft) : account && this.driveCredentials(account)
+      const draft = input.draft && this.prepareDrive(input.draft)
+      const c = draft ?? (account && this.driveCredentials(account))
       if (!c || (await this.drive.statFile(c, '/'))?.type !== 'directory') throw new Error()
+      const folder = draft?.defaultFolder ?? account!.defaultFolder
+      const topFolder = '/' + folder.split('/')[1]
+      const rootDirs = (await this.drive.listDirectory(c, '/').catch(() => []))
+        .filter(item => item.type === 'directory').map(item => normalizeDrivePath(item.path))
+      const probe = (path: string, top = false) => this.drive.statFile(c, path).catch(error => {
+        const status = driveStatus(error)
+        if (status === 404 || status === 409 || (top && status === 403)) return null
+        throw error
+      })
+      const listed = rootDirs.includes(topFolder)
+      const top = listed ? undefined : await probe(topFolder, true)
+      if (top === null && rootDirs.length > 0) {
+        return { ok: false, message: '坚果云账号已连通，但顶层目录「' + topFolder + '」尚未在坚果云中创建，请先在网页端创建同步文件夹，建议改为 /我的坚果云/晓灵。' }
+      }
+      const actual = folder === topFolder ? top : await probe(folder, true)
+      if (top?.type === 'file' || actual?.type === 'file') {
+        return { ok: false, message: '坚果云账号已连通，但默认目录是一个文件，请改用文件夹。' }
+      }
       if (account) {
         this.checkDriveIdentity(account)
         this.store.saveDrive({ ...account, status: 'connected', lastErrorFriendly: null, lastErrorTech: null })
       }
-      return { ok: true, message: '坚果云连接成功。' }
+      if (actual?.type === 'directory' || (folder === topFolder && listed)) {
+        return { ok: true, directoryState: 'exists', message: '坚果云连接成功，默认目录存在，尚未验证写入权限。' }
+      }
+      if (listed || top?.type === 'directory') {
+        return { ok: true, directoryState: 'parent_exists', message: '已确认顶层同步目录，未找到默认子目录，尚未验证写入权限。' }
+      }
+      return { ok: true, directoryState: 'unverified', message: '坚果云账号已连通，未能验证默认目录是否存在或可写。' }
     } catch (error) {
       return { ok: false, message: this.driveError(account, error, true).message }
     }
@@ -590,14 +632,14 @@ export class AssistantConnectorsService implements AssistantConnectorsRpcPort {
     this.assertProposal(input)
     if (!this.driveOptions.clippings) throw new AssistantConnectorError('剪藏索引不可用。')
     const { account, c } = this.connectedDrive()
-    const dir = parentPath(buildClippingDrivePath(input.clipping))
+    const dir = parentPath(buildClippingDrivePath({ ...input.clipping, baseFolder: account.defaultFolder }))
     const entries = await this.drive.listDirectory(c, dir).catch(error => {
-      if (driveStatus(error) === 404) return []
+      if (driveStatus(error) === 404 || driveStatus(error) === 409) return []
       throw this.driveError(account, error)
     })
     this.checkDriveIdentity(account)
     const existingNames = entries.map(entry => entry.name)
-    const targetPath = buildClippingDrivePath({ ...input.clipping, existingNames })
+    const targetPath = buildClippingDrivePath({ ...input.clipping, baseFolder: account.defaultFolder, existingNames })
     return this.planDriveWrite({ ...input, existingNames, targetPath }, 'save')
   }
 
@@ -622,19 +664,30 @@ export class AssistantConnectorsService implements AssistantConnectorsRpcPort {
     return this.planDriveWrite(input, 'trash')
   }
 
+  // 首次剪藏尚无月目录时，对子文件的探测也可能返回父目录冲突。
+  // 实写仍逐层验证目录、拒绝覆盖，审批前后都核对目标版本。
+  private async probeWriteTarget(c: DriveCredentials, path: string) {
+    try { return await this.drive.statFile(c, path) }
+    catch (error) {
+      if (driveStatus(error) === 404 || driveStatus(error) === 409) return null
+      throw error
+    }
+  }
+
   private async planDriveWrite(input: DriveWrite & {
     clipping?: ClippingInput; image?: SessionImage; existingNames?: string[]; targetPath?: string; sourcePath?: string; content?: string; sessionFileId?: string
   }, action: 'save' | 'move' | 'trash') {
     this.assertProposal(input)
     const { account, c } = this.connectedDrive()
     const now = this.nowFn()
-    const trashPath = (path: string) => DRIVE_TRASH + '/' + now + '-' + path.split('/').at(-1)
+    const trashDir = resolveDriveTrashDir(account.defaultFolder)
+    const trashPath = (path: string) => trashDir + '/' + now + '-' + path.split('/').at(-1)
     const source = action === 'save' ? undefined : normalizeDrivePath(input.sourcePath!)
     const raw = action === 'trash' ? trashPath(source!) : input.targetPath
     if (!raw || raw.endsWith('/')) throw new AssistantConnectorError('请指定文件名。')
     let target = normalizeDrivePath(raw.startsWith('/') ? raw : account.defaultFolder + '/' + raw)
-    if (source === '/' || source === target || target === DRIVE_TRASH) throw new AssistantConnectorError('请核对文件路径。')
-    const stat = (path: string) => this.drive.statFile(c, path).catch(error => { throw this.driveError(account, error) })
+    if (source === '/' || source === target || target === DRIVE_TRASH || target === trashDir) throw new AssistantConnectorError('请核对文件路径。')
+    const stat = (path: string) => this.probeWriteTarget(c, path).catch(error => { throw this.driveError(account, error) })
     const image = input.image
     let clipping = input.clipping
     let imagePath: string | undefined
@@ -644,10 +697,10 @@ export class AssistantConnectorsService implements AssistantConnectorsRpcPort {
       for (let attempt = 0; ; attempt++) {
         if (attempt > 8) throw new AssistantConnectorError('同名文件较多，请换个主题摘要。')
         if (image) {
-          const pair = buildPhotoArchivePairPaths({ ...clipping, imageExt: image.ext, existingNames: names })
+          const pair = buildPhotoArchivePairPaths({ ...clipping, baseFolder: account.defaultFolder, imageExt: image.ext, existingNames: names })
           target = pair.mdPath
           imagePath = pair.imagePath
-        } else target = buildClippingDrivePath({ ...clipping, existingNames: names })
+        } else target = buildClippingDrivePath({ ...clipping, baseFolder: account.defaultFolder, existingNames: names })
         let taken = !!await stat(target) || !!(imagePath && await stat(imagePath))
         if (!taken && imagePath && (input.existingNames?.length ?? 0) >= 100) {
           for (const ext of PHOTO_EXTENSIONS) {
@@ -704,7 +757,7 @@ export class AssistantConnectorsService implements AssistantConnectorsRpcPort {
           if (input.clipping) throw new AssistantConnectorError('刚出现同名文件，未覆盖，请重新剪藏。')
           existing = await stat(target)
           if (existing?.type !== 'file') throw new AssistantConnectorError('目标已变化，请核对后重试。')
-        } else if (!driveStatus(error) && !(error instanceof AssistantConnectorError)) throw new AssistantConnectorError('未收到完整回执，请先到坚果云核对，不要重复写入。')
+        } else if (!driveStatus(error) && !isDriveAuthFailure(error) && !(error instanceof AssistantConnectorError)) throw new AssistantConnectorError('未收到完整回执，请先到坚果云核对，不要重复写入。')
         else throw this.driveError(account, error)
       }
     }
@@ -730,6 +783,7 @@ export class AssistantConnectorsService implements AssistantConnectorsRpcPort {
         attachmentId: image.attachmentId, ext: image.ext, sha256: image.sha256, imagePath, bytes: image.bytes.length,
       } } : {}),
       content: data ? content : undefined, hash: data && createHash('sha256').update(data).digest('hex'),
+      sourceStat: original ? driveStat(original) : undefined, targetStat: existing ? driveStat(existing) : undefined,
       sourceVersion: original ? digestOf(original) : undefined, targetVersion: existing ? digestOf(existing) : undefined,
     }
     const createdAt = this.nowFn()
@@ -757,6 +811,8 @@ export class AssistantConnectorsService implements AssistantConnectorsRpcPort {
     let account: CloudDriveAccountView | undefined
     let attempted = false
     let backedUp = false
+    let verifyingMove = false
+    let moving = false
     let savedImagePath: string | undefined
     try {
       if (!p || !draft || digestOf({ preview: p, draft }) !== ticket.argsDigest) throw new AssistantConnectorError('确认内容不完整，请重新发起。')
@@ -776,47 +832,70 @@ export class AssistantConnectorsService implements AssistantConnectorsRpcPort {
             draft.clipping?.imageDrivePath !== ref.imagePath || ref.imagePath !== p.targetPath.slice(0, -3) + '.' + ref.ext) {
           throw new AssistantConnectorError('原图不可用或已变化，请重新确认。')
         }
-        if (await this.drive.statFile(c, ref.imagePath)) throw new AssistantConnectorError('原图目标已存在，未覆盖。')
+        if (await this.probeWriteTarget(c, ref.imagePath)) throw new AssistantConnectorError('原图目标已存在，未覆盖。')
       }
-      const target = await this.drive.statFile(c, p.targetPath)
-      const source = p.sourcePath ? await this.drive.statFile(c, p.sourcePath) : null
+      const target = await this.probeWriteTarget(c, p.targetPath)
+      const source = p.sourcePath ? await this.probeWriteTarget(c, p.sourcePath) : null
       if (draft.clipping && (target || p.action !== 'save' || p.backupPath || !data)) {
         throw new AssistantConnectorError('剪藏目标已变化，未覆盖原文件。')
       }
-      if ((target ? digestOf(target) : undefined) !== draft.targetVersion ||
-          (source ? digestOf(source) : undefined) !== draft.sourceVersion || !!target !== !!p.backupPath) {
-        throw new AssistantConnectorError('网盘文件已变化，请重新确认。')
+      verifyDriveVersion(target, draft.targetVersion, draft.targetStat)
+      verifyDriveVersion(source, draft.sourceVersion, draft.sourceStat)
+      if (!!target !== !!p.backupPath || !!source !== !!p.sourcePath) throw new AssistantConnectorError(changedDriveFile)
+
+      const move = async (from: string, to: string, digest?: string, approved?: DriveFileStat) => {
+        const current = await this.probeWriteTarget(c, from)
+        verifyDriveVersion(current, digest, approved)
+        if (!current || current.type !== 'file') throw new AssistantConnectorError(changedDriveFile)
+        const { etag, modified, size } = approved ?? current
+        this.checkDriveIdentity(connected.account)
+        attempted = moving = true
+        await this.drive.moveFile(c, from, to, { expectedEtag: etag, expectedModified: modified, expectedSize: size })
+        if (!etag || etag.startsWith('W/')) {
+          verifyingMove = true
+          const moved = await this.drive.statFile(c, to)
+          if (moved?.type !== 'file' || moved.size !== size || (etag && moved.etag !== etag) ||
+              (modified && moved.modified !== modified)) throw new AssistantConnectorError('移后核对发现差异。')
+          verifyingMove = false
+        }
+        moving = false
       }
       this.checkDriveIdentity(account)
       await this.drive.ensureDirectory(c, parentPath(p.targetPath))
       if (p.backupPath) {
-        await this.drive.ensureDirectory(c, DRIVE_TRASH)
-        this.checkDriveIdentity(account)
-        attempted = true
-        await this.drive.moveFile(c, p.targetPath, p.backupPath)
+        await this.drive.ensureDirectory(c, parentPath(p.backupPath))
+        if (p.sourcePath) verifyDriveVersion(await this.probeWriteTarget(c, p.sourcePath), draft.sourceVersion, draft.sourceStat)
+        await move(p.targetPath, p.backupPath, draft.targetVersion, draft.targetStat)
         backedUp = true
       }
-      this.checkDriveIdentity(account)
-      attempted = true
-      if (ref && image) {
-        await this.drive.putFile(c, ref.imagePath, image.bytes)
-        savedImagePath = ref.imagePath
+      if (p.sourcePath) {
+        verifyDriveVersion(await this.probeWriteTarget(c, p.targetPath))
+        await move(p.sourcePath, p.targetPath, draft.sourceVersion, draft.sourceStat)
+      } else if (data) {
         this.checkDriveIdentity(account)
+        attempted = true
+        if (ref && image) {
+          await this.drive.putFile(c, ref.imagePath, image.bytes)
+          savedImagePath = ref.imagePath
+          this.checkDriveIdentity(account)
+        }
+        await this.drive.putFile(c, p.targetPath, data)
       }
-      if (data) await this.drive.putFile(c, p.targetPath, data)
-      else await this.drive.moveFile(c, p.sourcePath!, p.targetPath)
       const indexFailed = draft.clipping && !this.indexClipping(draft.clipping, p.targetPath)
       return this.approvals.recordExecutionOutcome(ticket.id, {
         executionState: 'succeeded', resultSummary: indexFailed ? '已存至坚果云，本地索引未建成，请勿重复上传。' : backedUp ? '已备份原文件并完成操作。' : '网盘操作已完成。',
       })!
     } catch (error) {
       const status = driveStatus(error)
-      const unknown = backedUp || (attempted && (!status || status >= 500 || status === 408))
+      const changed = !verifyingMove && (status === 412 || (error instanceof AssistantConnectorError && error.message === changedDriveFile))
+      const unknown = verifyingMove || (!changed && backedUp) || (attempted && !changed && (!status || status >= 500 || status === 408))
       const friendly = savedImagePath ? new AssistantConnectorError(this.partialArchive(account, savedImagePath, error))
+        : changed ? new AssistantConnectorError(changedDriveFile + (backedUp ? '原目标已备份，请核对回收站。' : ''))
         : this.driveError(account, error)
       return this.approvals.recordExecutionOutcome(ticket.id, {
         executionState: unknown ? 'unknown' : 'failed',
-        resultSummary: unknown && !savedImagePath ? (backedUp ? '原文件已备份，请核对回收站和目标路径。' : '执行结果未知，请到坚果云核对。') : friendly.message,
+        resultSummary: unknown && moving ? '移后核对发现差异或回执不明，请前往坚果云确认。'
+          : unknown && !savedImagePath ? (backedUp ? '原文件已备份，请核对回收站和目标路径。' : '执行结果未知，请到坚果云核对。') : friendly.message,
         errorFriendly: unknown ? null : friendly.message,
       })!
     }

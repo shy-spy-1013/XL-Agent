@@ -1,3 +1,4 @@
+export { estimateGenerateRequestTokens } from './request-tokens.ts'
 export {
   CONTEXT_PART_LABELS,
   DEFAULT_USD_TO_CNY_RATE,
@@ -68,6 +69,7 @@ export {
 export {
   buildEffectivePriceTable,
   loadPiAiPriceCatalog,
+  getPiAiCatalogDiagnostics,
   modelPriceKey,
   resolveModelPricing,
   type ExtendedPriceEntry,

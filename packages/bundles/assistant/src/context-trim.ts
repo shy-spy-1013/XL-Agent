@@ -6,6 +6,86 @@ import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 type RequestMessage = GenerateOptions['messages'][number]
 type ContentBlock = RequestMessage['content'][number]
 
+function receiptIds(text: string, tool: string): string[] {
+  // 正文后的编号属于本条记忆，“替换”后的编号只说明旧版本。
+  const primary = (line: string) =>
+    [...line.matchAll(/（id:\s*(pmem_[0-9a-f]{12})(?:，替换\s*pmem_[0-9a-f]{12})?）/gu)].at(-1)?.[1]
+  if (tool === 'save_memory') {
+    const id = primary(text)
+    return id ? [id] : []
+  }
+  return [...new Set(text.split(/\r?\n/u).flatMap(line => {
+    const id = primary(line)
+    return id ? [id] : line.match(/\bpmem_[0-9a-f]{12}\b/gu) ?? []
+  }))]
+}
+
+/** 仅投影外发消息。调用编号可跨轮复用，记住原调用的位置并按结果逐一消费。 */
+export function redactRemovedMemoryToolReceipts(
+  messages: readonly RequestMessage[],
+  isMemoryActive: (id: string) => boolean,
+): { messages: RequestMessage[]; redacted: number } {
+  const next = [...messages]
+  const calls = new Map<string, { index: number; block: number; name: string }>()
+  const active = new Map<string, boolean>()
+  const inactive = (id: string) => {
+    if (!active.has(id)) {
+      try { active.set(id, isMemoryActive(id)) } catch { active.set(id, false) }
+    }
+    return !active.get(id)
+  }
+  let redacted = 0
+  messages.forEach((message, index) => {
+    if (message.role === 'assistant') {
+      calls.clear()
+      message.content.forEach((part, block) => {
+        if (part.type === 'tool-call' && ['save_memory', 'search_memory', 'forget_memory'].includes(part.name)) {
+          calls.set(String(part.id), { index, block, name: part.name })
+        }
+      })
+      return
+    }
+    if (message.role !== 'tool') return
+    const call = calls.get(String(message.toolCallId))
+    if (!call) return
+    calls.delete(String(message.toolCallId))
+    const receipt = message.content.map(b => b.type === 'text' ? b.text : '').join('\n')
+    const ids = receiptIds(receipt, call.name)
+    const removed = ids.filter(inactive)
+    if (!removed.length) return
+    const names = removed.join('、')
+    let text = '（记忆条目 ' + names + ' 已移出或彻底清除，原回执内容已遮盖，不再发送给模型。）'
+    if (call.name === 'save_memory') {
+      const source = next[call.index]!
+      const args = JSON.stringify({ redacted: true, id: removed[0], note: '该记忆已移出或清除，原参数已遮盖' })
+      next[call.index] = { ...source, content: source.content.map((part, i) =>
+        i === call.block && part.type === 'tool-call' ? { ...part, arguments: args } : part) } as RequestMessage
+    } else if (call.name === 'forget_memory') {
+      text = '（已忘掉记忆条目 ' + names + '，原记忆正文已遮盖，不再发送给模型。）'
+    } else if (removed.length < ids.length) {
+      // 列表项的正文可以换行，编号在正文末尾，整项遮盖避免残留前半段。
+      const lines = receipt.split(/\r?\n/u)
+      const rows: string[] = []
+      let inItem = false
+      for (const line of lines) {
+        if (line.startsWith('- ')) inItem = true
+        else if (inItem && !receiptIds(rows.at(-1)!, call.name).length) {
+          rows[rows.length - 1] += '\n' + line
+          continue
+        } else inItem = false
+        rows.push(line)
+      }
+      text = rows.map(line => {
+        const hidden = receiptIds(line, call.name).filter(inactive)
+        return hidden.length ? '- （记忆 ' + hidden.join('、') + ' 已移出或彻底清除，原内容已遮盖）' : line
+      }).join('\n')
+    }
+    next[index] = { ...message, content: [{ type: 'text', text }] }
+    redacted++
+  })
+  return { messages: next, redacted }
+}
+
 export const ASSISTANT_MATERIAL_KEEP_ROUNDS = 2
 
 /** 便条比原文还长就没必要替换。 */
@@ -137,8 +217,9 @@ export function elideOldMaterialsCacheAware(
   keepRounds: number,
   steeredIds: ReadonlySet<string>,
   state: MaterialState,
+  nearHardLine = false,
 ) {
-  return projectMaterials(messages, keepRounds, steeredIds, state)
+  return projectMaterials(messages, keepRounds, steeredIds, state, nearHardLine)
 }
 
 function projectMaterials(
@@ -146,6 +227,7 @@ function projectMaterials(
   keepRounds: number,
   steeredIds: ReadonlySet<string>,
   state?: MaterialState,
+  nearHardLine = false,
 ): { messages: RequestMessage[]; elided: number } {
   const keep = Math.max(1, Math.trunc(keepRounds))
   const starts: number[] = []
@@ -159,8 +241,7 @@ function projectMaterials(
   const previous = state?.previouslyElidedKeys
   if (!boundary && !previous?.size) return { messages: [...messages], elided: 0 }
   const next = [...messages]
-  const pending: { key: string; index: number; block?: number; text: string }[] = []
-  let saved = 0
+  const pending: { saved: number; key: string; index: number; block?: number; text: string }[] = []
   let elided = 0
   const apply = ({ index, block, text }: typeof pending[number]) => {
     const message = next[index]!
@@ -169,11 +250,10 @@ function projectMaterials(
     next[index] = { ...message, content } as RequestMessage
   }
   const consider = (key: string, index: number, before: number, text: string, block?: number) => {
-    const note = { key, index, text, ...(block === undefined ? {} : { block }) }
+    const note = { saved: before - text.length, key, index, text, ...(block === undefined ? {} : { block }) }
     if (!previous || previous.has(key)) return apply(note)
     if (index >= boundary) return
     pending.push(note)
-    saved += before - text.length
   }
 
   const callArgs = new Map<string, { name: string; args: Record<string, unknown> }>()
@@ -198,7 +278,13 @@ function projectMaterials(
       if (call.name === 'manage_todo' && action !== 'list') return
       if (call.name === 'manage_ledger' && action !== 'list' && action !== 'summary' && action !== 'export'
         && !(action === 'config' && op === 'list_config')) return
-      const text = describe(call.args)
+      let text: string
+      if (call.name === 'manage_ledger' && action === 'export') {
+        const receipt = message.content.map(b => b.type === 'text' ? b.text : '').join('')
+        const ref = /已生成《[^》\n]+》(?:（文件编号 [^）\n]+）)?(?=，共)/u.exec(receipt)?.[0]
+        if (!ref) return
+        text = ref + '。请在对话文件中查看，不要重复调用 manage_ledger(action="export") 重新生成文件，如需查看数字请用 manage_ledger(action="summary")。'
+      } else text = describe(call.args)
       const key = 'tool:' + (id ?? (index + ':' + message.toolCallId))
       return consider(key, index, textLength(message.content), text)
     }
@@ -221,19 +307,25 @@ function projectMaterials(
     }
   })
   if (previous && pending.length) {
-    // 计算从最早改写处之后需重算的正文与调用参数。此前已裁的材料仅计便条长度。
-    const first = pending[0]!
-    let tail = first.block === undefined ? 0 : textLength(next[first.index]!.content.slice(first.block + 1))
-    for (let i = first.index + 1; i < next.length; i++) {
-      const msg = next[i]!
-      tail += textLength(msg.content)
-      for (const b of msg.content) if (b.type === 'tool-call') tail += b.arguments.length
-    }
-    if (keep === 1 || (saved >= MIN_ELIDE_NEW_SAVINGS_CHARS && saved >= tail * MAX_ELIDE_TAIL_BUST_RATIO)) {
-      for (const note of pending) {
-        previous.add(note.key)
-        apply(note)
+    // 从后往前累计可节约量，选满足缓存门槛的最长后缀。
+    let begin = pending.length
+    let saved = 0
+    let tail = 0
+    let end = next.length
+    for (let i = pending.length - 1; i >= 0; i--) {
+      const note = pending[i]!
+      saved += note.saved
+      while (end > note.index + 1) {
+        const msg = next[--end]!
+        tail += textLength(msg.content)
+        for (const b of msg.content) if (b.type === 'tool-call') tail += b.arguments.length
       }
+      const rest = note.block === undefined ? 0 : textLength(next[note.index]!.content.slice(note.block + 1))
+      if (nearHardLine || keep === 1 || (saved >= MIN_ELIDE_NEW_SAVINGS_CHARS && saved >= (tail + rest) * MAX_ELIDE_TAIL_BUST_RATIO)) begin = i
+    }
+    for (const note of pending.slice(begin)) {
+      previous.add(note.key)
+      apply(note)
     }
   }
   return { messages: next, elided }

@@ -8,7 +8,7 @@ import {
   type AssistantRepeatKind,
   type AssistantScheduleKind,
   type AssistantScheduleRule,
-  type AssistantScheduleView,
+  type DispatchScheduleView as AssistantScheduleView,
 } from '@personal/assistant-schedule/contract'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useAssistantConnectorsStore } from '../store/assistant-connectors-store.ts'
@@ -42,12 +42,16 @@ function lastResultText(view: AssistantScheduleView, now: number): { text: strin
   switch (view.lastResult) {
     case 'reminded':
       return { text: `上次 ${when} 已提醒`, tone: 'normal' }
-    case 'submitted':
-      return { text: `上次 ${when} 已执行`, tone: 'normal' }
+    case 'pending_dispatch': return { text: `上次 ${when} 待派发`, tone: 'normal' }
+    case 'dispatching': return { text: `上次 ${when} 派发中`, tone: 'normal' }
+    case 'enqueued': return { text: `上次 ${when} 已入队`, tone: 'normal' }
+    case 'completed': return { text: `上次 ${when} 已完成`, tone: 'normal' }
+    case 'reconcile_required': return { text: `上次 ${when} 待核对，请先查看结果`, tone: 'warn' }
+    case 'submitted': return { text: `上次 ${when} 已提交（历史记录）`, tone: 'normal' }
     case 'skipped':
-      return { text: `${when} 错过了，已跳过`, tone: 'warn' }
+      return { text: `${when} 已跳过`, tone: 'warn' }
     case 'failed':
-      return { text: `上次 ${when} 没成功，请稍后重试`, tone: 'err' }
+      return { text: `上次 ${when} 失败，请稍后重试`, tone: 'err' }
   }
 }
 
@@ -137,7 +141,7 @@ function ScheduleRow(props: {
           type="button"
           data-testid="schedule-row-confirm"
           disabled={props.busy}
-          onClick={() => void run(() => store.confirm(view.id))}
+          onClick={() => void run(() => store.confirm(view))}
           className={`${BTN} a-primary min-h-9 px-3 text-xs`}
         >
           确认创建

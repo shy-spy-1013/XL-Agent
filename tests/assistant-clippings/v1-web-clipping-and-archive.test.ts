@@ -91,6 +91,7 @@ it('登录、验证码和限流只请用户粘贴，不重试，逐跳拒内网'
 })
 it('路径只由分类和清洗后的主题生成，重名递增，原题保留在文件内', () => {
   const path = buildClippingDrivePath(clip)
+  expect(buildClippingDrivePath({ ...clip, baseFolder: '/我的坚果云/晓灵///' })).toBe('/我的坚果云' + path)
   expect(path).toBe('/晓灵/剪藏/2026-12/2026-12-22_攻略_成都亲子游三日路线.md')
   const second = buildClippingDrivePath({ ...clip, existingNames: [path.split('/').at(-1)!] })
   expect(second).toBe(path.replace('.md', '-2.md'))
@@ -176,7 +177,7 @@ async function harness(friendMode = false) {
     await ctx.eventBus.command({ command_id: crypto.randomUUID(), type: 'HUMAN_INPUT', payload: { sessionId, text } } as never)
     await vi.waitFor(() => expect(count()).toBeGreaterThan(before), { timeout: 6000 })
   }
-  return { app, adapter, sessionId, files, round, events }
+  return { app, adapter, sessionId, files, round, events, transport }
 }
 it('裸链接后日常确认可直存，同样的确认遇到本轮外部读取仍须审批', async () => {
   const { app, files, round } = await harness()
@@ -316,3 +317,16 @@ it('微信真实收信循环透传引用和转发地址，无地址卡片直接�
   await vi.waitFor(() => expect(sent).toContain('微信暂未把这张卡片的链接传过来，请复制链接文字发给我，我马上帮你读。'), { timeout: 4000 })
   expect(received).toEqual([expect.stringContaining(clip.sourceUrl), expect.stringContaining('https://example.org/b')])
 }, 8000)
+
+it.each([404, 409])('月目录缺失 %i 时探测、写入与索引共用专用目录', async status => {
+  const { app, files, transport, sessionId } = await harness()
+  const svc = app.assistantConnectors
+  svc.upsertDriveAccount({ email: 'clips@example.org', appPassword: 'test-only', defaultFolder: '/共享/资料/' })
+  const list = vi.spyOn(transport, 'listDirectory').mockRejectedValue({ status })
+  vi.spyOn(transport, 'statFile').mockRejectedValueOnce({ status })
+  await svc.saveClipping({ sessionId, clipping: clip, guard: createTurnApprovalGuardState(), explicitUserIntent: true, isScheduledRun: false })
+  expect(list.mock.calls[0]?.[1]).toBe('/共享/资料/剪藏/2026-12')
+  const path = buildClippingDrivePath({ ...clip, baseFolder: '/共享/资料' })
+  expect(files.has(path)).toBe(true)
+  expect(app.assistantClippings.search()[0]?.drivePath).toBe(path)
+})

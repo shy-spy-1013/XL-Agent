@@ -5,7 +5,8 @@ export type AssistantScheduleStatus = 'active' | 'paused' | 'pending_confirm' | 
 export type AssistantRepeatKind = 'once' | 'daily' | 'weekdays' | 'weekly' | 'monthly'
 /** catch_up = 错过后恢复时补发一次；skip = 跳过这次。 */
 export type AssistantMissedPolicy = 'catch_up' | 'skip'
-export type AssistantFireStatus = 'reminded' | 'submitted' | 'skipped' | 'failed'
+export type AssistantFireStatus = 'pending_dispatch' | 'dispatching' | 'enqueued' | 'completed' | 'reconcile_required'
+  | 'reminded' | 'submitted' | 'skipped' | 'failed'
 
 export interface AssistantScheduleRule {
   repeat: AssistantRepeatKind
@@ -19,7 +20,9 @@ export interface AssistantScheduleRule {
   monthDay?: number
 }
 
-export interface AssistantScheduleView {
+type LegacyFireStatus = 'reminded' | 'submitted' | 'skipped' | 'failed'
+export type DispatchScheduleView = AssistantScheduleView<AssistantFireStatus>
+export interface AssistantScheduleView<Status extends AssistantFireStatus = LegacyFireStatus> {
   id: string
   kind: AssistantScheduleKind
   status: AssistantScheduleStatus
@@ -35,11 +38,29 @@ export interface AssistantScheduleView {
   sourceSessionId: string | null
   resultSessionId: string | null
   lastFireAt: number | null
-  lastResult: AssistantFireStatus | null
+  lastResult: Status | null
   lastError: string | null
   createdAt: number
   updatedAt: number
   version: number
+  confirmDigest?: string
+}
+
+export interface ScheduleExpectation {
+  expectedVersion?: number
+  expectedDigest?: string
+}
+
+type ConfirmFields = Pick<AssistantScheduleView, 'title' | 'body' | 'push' | 'sourceSessionId'> &
+  { kind: string; missedPolicy: string } & ({ ruleJson: string } | { rule: AssistantScheduleRule })
+
+export function computeScheduleConfirmDigest(value: ConfirmFields): string {
+  const rule = 'ruleJson' in value ? JSON.parse(value.ruleJson) : value.rule
+  const text = JSON.stringify([value.kind, value.title, value.body, normalizeAssistantRule(rule),
+    value.push, value.missedPolicy, value.sourceSessionId])
+  let hash = 2166136261
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619)
+  return (hash >>> 0).toString(16).padStart(8, '0')
 }
 
 export interface AssistantScheduleInboxItem {
@@ -56,11 +77,11 @@ export interface AssistantScheduleInboxItem {
   sourceSessionId: string | null
 }
 
-export interface AssistantScheduleListResponse {
+export interface AssistantScheduleListResponse<Status extends AssistantFireStatus = LegacyFireStatus> {
   available: boolean
   reason?: string
   now: number
-  items: AssistantScheduleView[]
+  items: AssistantScheduleView<Status>[]
 }
 
 export interface AssistantScheduleInboxResponse {
@@ -94,7 +115,7 @@ export type AssistantScheduleNoticeKind = 'created' | 'proposed' | 'updated' | '
 export interface AssistantScheduleNoticePayload {
   kind: AssistantScheduleNoticeKind
   turn: number | null
-  schedule: AssistantScheduleView
+  schedule: DispatchScheduleView
   createdAt: number
 }
 

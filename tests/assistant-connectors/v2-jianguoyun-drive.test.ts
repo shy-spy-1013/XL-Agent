@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   AssistantConnectorsService, ASSISTANT_DRIVE_TOOL_NAMES, MAX_DRIVE_BYTES, createTurnApprovalGuardState,
-  isInsideDriveSafeFolder, normalizeDrivePath, withDriveRetry, type CloudDriveTransport, type ApprovalTicketView,
+  ensureDriveDirectories, resolveDriveTrashDir, isInsideDriveSafeFolder, normalizeDrivePath, withDriveRetry, type CloudDriveTransport, type ApprovalTicketView,
 } from '../../packages/core-services/assistant-connectors/src/index.ts'
 import { FRIEND_BUS_ENDPOINTS } from '../../packages/core-services/friend-mode/src/index.ts'
 import { isDriveSaveRequest } from '../../packages/bundles/assistant/src/tools.ts'
@@ -243,4 +243,89 @@ describe('坚果云网盘与分级确认', () => {
       expect(await round('已断开')).toEqual([])
     } finally { await app.dispose() }
   }, 30000)
+})
+
+describe('网盘目录预检与诊断', () => {
+  it('逐段创建，冲突后复查，不接受文件或未经确认的目录', async () => {
+    const signal = new AbortController().signal
+    const steps: string[] = []
+    const dir = { type: 'directory' }
+    const stat = vi.fn().mockResolvedValueOnce(dir).mockRejectedValueOnce({ status: 409 })
+      .mockRejectedValueOnce({ status: 404 }).mockResolvedValueOnce(dir)
+    const createDirectory = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce({ status: 405 })
+    const client = { stat, createDirectory }
+    await ensureDriveDirectories(client, '/a/b/c/', signal)
+    for (const fn of [stat, createDirectory]) {
+      fn.mock.calls.forEach(([path, options], i) => {
+        expect(options.signal).toBe(signal)
+        if (fn === createDirectory) expect(options.recursive).toBe(false)
+        steps[fn.mock.invocationCallOrder[i]!] = (fn === stat ? '?' : '+') + path
+      })
+    }
+    expect(steps.filter(Boolean)).toEqual(['?/a','?/a/b','+/a/b','?/a/b/c','+/a/b/c','?/a/b/c'])
+    stat.mockResolvedValueOnce({ type: 'file' })
+    await expect(ensureDriveDirectories(client, '/a', signal)).rejects.toMatchObject({ stage: 'stat', path: '/a', status: 409 })
+    stat.mockRejectedValueOnce({ status: 404 }).mockResolvedValueOnce({ type: 'file' })
+    createDirectory.mockRejectedValueOnce({ status: 405 })
+    await expect(ensureDriveDirectories(client, '/a', signal)).rejects.toMatchObject({ stage: 'verify', status: 405 })
+    stat.mockRejectedValueOnce({ status: 404 })
+    createDirectory.mockRejectedValueOnce({ status: 403, request: settings })
+    const failure = await ensureDriveDirectories(client, '/a', signal).catch(e => e)
+    expect(failure).toMatchObject({ stage: 'createDirectory', path: '/a', status: 403 })
+    expect(JSON.stringify(failure)).not.toContain(settings.appPassword)
+  })
+
+  it('顶层列表为空、不可读、遗漏可查目录时兼容；同名文件或缺失顶层给出建议', async () => {
+    const { svc, drive, files } = fixture()
+    const test = (defaultFolder: string) => svc.testDriveAccount({ draft: { ...settings, defaultFolder } })
+    expect((await test('/晓灵')).ok).toBe(true)
+    drive.listDirectory = async () => { throw { status: 403 } }
+    expect((await test('/晓灵')).ok).toBe(true)
+    const dir = (path: string) => ({ path, name: path.slice(1), type: 'directory' as const, size: 0 })
+    drive.listDirectory = async () => [dir('/我的坚果云')]
+    expect((await test('/我的坚果云/晓灵')).ok).toBe(true)
+    files.set('/我的坚果云/文件', Buffer.from('x'))
+    expect(await test('/我的坚果云/文件')).toMatchObject({ ok: false, message: expect.stringContaining('文件') })
+    const original = drive.statFile
+    for (const status of [403, 404, 409]) {
+      drive.statFile = async (c, path) => {
+        if (path === '/晓灵') throw { status }
+        return original(c, path)
+      }
+      expect(await test('/晓灵/工作')).toMatchObject({ ok: false, message: expect.stringContaining('/我的坚果云/晓灵') })
+    }
+    drive.statFile = async (c, path) => path === '/晓灵' ? dir(path) : original(c, path)
+    expect((await test('/晓灵/工作')).ok).toBe(true)
+  })
+
+  it.each([401, 403, 404, 409, 429, 500])('错误 %i 只存状态码，权限拒绝不作密码失效', async status => {
+    const { svc, drive } = fixture()
+    const { id } = svc.upsertDriveAccount(settings)
+    drive.statFile = async () => { throw Object.assign(new Error(settings.appPassword), { status, code: 'EAUTH' }) }
+    const result = await svc.testDriveAccount({ id })
+    expect(result.ok).toBe(false)
+    expect(svc.listDriveAccounts()[0]).toMatchObject({ status: status === 401 ? 'auth_expired' : 'error', lastErrorTech: 'HTTP ' + status })
+    expect(JSON.stringify([result, svc.bootstrap()])).not.toContain(settings.appPassword)
+    if (status === 403) expect(result.message).toContain('权限')
+  })
+
+  it('嵌套目录覆盖和删除共用顶层回收站，任何层次的回收站不能直写', async () => {
+    const { svc, save, drive, files, approve } = fixture()
+    const folder = '/共享/资料/晓灵'
+    expect(resolveDriveTrashDir('/晓灵工作区')).toBe('/晓灵回收站')
+    expect(resolveDriveTrashDir(folder)).toBe('/共享/晓灵回收站')
+    expect(isInsideDriveSafeFolder(folder + '/下层/晓灵回收站/报告', folder)).toBe(false)
+    svc.upsertDriveAccount({ ...settings, defaultFolder: folder })
+    const sourcePath = folder + '/报告.md'
+    files.set(sourcePath, Buffer.from('old'))
+    const ensure = vi.spyOn(drive, 'ensureDirectory')
+    const ticket = (await save()).ticket!
+    expect(ticket.externalWrite?.backupPath).toContain('/共享/晓灵回收站/')
+    expect((await approve(ticket)).executionState).toBe('succeeded')
+    expect(ensure.mock.calls.map(call => call[1])).toContain('/共享/晓灵回收站')
+    const other = folder + '/旧报告.md'
+    files.set(other, Buffer.from('old'))
+    const trash = await svc.executeOrProposeDriveTrash({ ...base(), sourcePath: other })
+    expect(trash.ticket?.externalWrite?.targetPath).toContain('/共享/晓灵回收站/')
+  })
 })

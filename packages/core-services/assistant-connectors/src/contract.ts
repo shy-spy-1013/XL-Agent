@@ -577,7 +577,12 @@ export interface UpsertCloudDriveAccountInput {
   appPassword: string
   defaultFolder?: string
 }
-export interface CloudDriveTestResult { ok: boolean; message: string }
+export interface CloudDriveTestResult {
+  ok: boolean
+  message: string
+  directoryState?: 'exists' | 'parent_exists' | 'unverified'
+}
+export interface DriveFileStat { etag?: string; modified?: string; size: number }
 export interface CloudDriveEntry {
   path: string
   name: string
@@ -609,8 +614,13 @@ export function normalizeDrivePath(path: string): string {
   return '/' + parts.join('/')
 }
 
+export function resolveDriveTrashDir(defaultFolder: string): string {
+  const parts = normalizeDrivePath(defaultFolder).split('/').filter(Boolean)
+  return parts.length > 1 ? '/' + parts[0] + DRIVE_TRASH : DRIVE_TRASH
+}
+
 export function isInsideDriveSafeFolder(path: string, safeFolder: string): boolean {
   const folder = normalizeDrivePath(safeFolder)
   const target = normalizeDrivePath(path)
-  return folder !== '/' && target.startsWith(folder + '/') && !target.startsWith(DRIVE_TRASH + '/')
+  return folder !== '/' && target.startsWith(folder + '/') && !target.split('/').includes(DRIVE_TRASH.slice(1))
 }

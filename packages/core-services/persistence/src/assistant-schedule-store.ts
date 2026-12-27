@@ -157,6 +157,7 @@ export function updateAssistantSchedule(
   id: string,
   patch: AssistantSchedulePatch,
   now: number,
+  expected?: { version: number; status: string },
 ): AssistantScheduleRow | undefined {
   const sets: string[] = []
   const values: Array<string | number | null> = []
@@ -168,7 +169,10 @@ export function updateAssistantSchedule(
   }
   sets.push('version = version + 1', 'updated_at = ?')
   values.push(now, id)
-  store.db.prepare(`UPDATE assistant_schedules SET ${sets.join(', ')} WHERE id = ?`).run(...values)
+  const guard = expected ? ' AND version = ? AND status = ?' : ''
+  if (expected) values.push(expected.version, expected.status)
+  const result = store.db.prepare(`UPDATE assistant_schedules SET ${sets.join(', ')} WHERE id = ?${guard}`).run(...values)
+  if (result.changes !== 1) return undefined
   return getAssistantSchedule(store, id)
 }
 
@@ -253,4 +257,35 @@ export function markAssistantScheduleFiresRead(store: EngineStore, scheduleId: s
   store.db
     .prepare(`UPDATE assistant_schedule_fires SET read_at = ? WHERE schedule_id = ? AND read_at IS NULL`)
     .run(now, scheduleId)
+}
+
+export function compareAndUpdateAssistantSchedule(
+  store: EngineStore, id: string, expected: { version: number; status: string }, patch: AssistantSchedulePatch, now: number,
+) {
+  return updateAssistantSchedule(store, id, patch, now, expected)
+}
+
+export function listPendingDispatchFires(store: EngineStore) {
+  return store.db.prepare(`SELECT * FROM assistant_schedule_fires WHERE status IN ('pending_dispatch','dispatching')
+    ORDER BY rowid`).all().map(fireFromRow)
+}
+
+export function listEnqueuedFires(store: EngineStore) {
+  return store.db.prepare("SELECT * FROM assistant_schedule_fires WHERE status='enqueued'").all().map(fireFromRow)
+}
+
+export function findAssistantScheduleFire(store: EngineStore, inputId: string) {
+  return getAssistantScheduleFire(store, inputId.replace(/^assistant-schedule:/u, ''))
+}
+
+export function compareAndUpdateAssistantScheduleFire(
+  store: EngineStore, id: string, expectedStatus: string, status: string, detail: string | null,
+) {
+  return store.db.prepare('UPDATE assistant_schedule_fires SET status=?,detail=? WHERE id=? AND status=?')
+    .run(status, detail, id, expectedStatus).changes === 1
+}
+
+export function isLatestAssistantScheduleFire(store: EngineStore, fire: AssistantScheduleFireRow) {
+  return store.db.prepare('SELECT id FROM assistant_schedule_fires WHERE schedule_id=? ORDER BY rowid DESC LIMIT 1')
+    .get(fire.scheduleId)?.id === fire.id
 }

@@ -292,6 +292,8 @@ export function NotificationSettingsCard() {
           <ul data-testid="notification-device-list" className="flex flex-col gap-1.5">
             {devices.map((device) => {
               const isCurrent = device.deviceId === identity.deviceId
+              const suffix = '#' + device.deviceId.slice(-4)
+              const active = new Date(device.lastSeenAt).toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'short' })
               return (
                 <li
                   key={device.deviceId}
@@ -300,9 +302,13 @@ export function NotificationSettingsCard() {
                   className="a-surface-2 flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs"
                 >
                   <div className="min-w-0 flex-1">
-                    <p className="truncate font-medium a-text">
-                      {device.label}
+                    <p className="break-all font-medium a-text">
+                      {device.label} {suffix}
                       {isCurrent ? <span className="ml-1.5 text-[11px] font-normal a-text-3">（当前设备）</span> : null}
+                    </p>
+                    <p className="text-[11px] a-text-3">
+                      <span className="inline-block">最近活跃 {active}</span>{' '}
+                      <span className="inline-block">登记于 {new Date(device.createdAt).toLocaleDateString('zh-CN')}</span>
                     </p>
                     <p className="text-[11px] a-text-3">
                       {channelLabel(device.channel)} · {device.pushEnabled ? '已订阅推送' : '仅网页内弹条'}
@@ -313,7 +319,11 @@ export function NotificationSettingsCard() {
                       type="button"
                       data-testid="notification-device-remove"
                       disabled={busy}
-                      onClick={() => void removeDevice(device.deviceId)}
+                      onClick={() => {
+                        if (window.confirm('移除设备「' + device.label + ' ' + suffix + '」？最近活跃 ' + active + '。')) {
+                          void removeDevice(device.deviceId)
+                        }
+                      }}
                       className="a-text-2 a-hover min-h-8 shrink-0 rounded-lg px-2.5 text-[11px] transition-colors disabled:opacity-50"
                     >
                       移除

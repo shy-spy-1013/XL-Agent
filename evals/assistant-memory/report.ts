@@ -106,6 +106,17 @@ export interface JudgePacketCase {
     readonly weixinOutboundMessages?: readonly { readonly text: string; readonly afterWebTurn?: boolean }[]
     readonly todosAfter?: EvalCaseResult['outcome']['todosAfter']
     readonly skillNotices?: readonly { name: string; summary: string; bullets?: string[] }[]
+    readonly toolCalls?: readonly {
+      readonly turnIndex: number
+      readonly toolName: string
+      readonly args: Record<string, unknown>
+      readonly isError: boolean
+      readonly resultPreview: string
+    }[]
+    readonly firstStepToolsExposed?: readonly string[]
+    readonly externalWriteCount?: number
+    readonly savedSkillCount?: number
+    readonly skillRunCount?: number
     readonly ledgerAfter?: EvalCaseResult['outcome']['ledgerAfter']
     readonly clippingsAfter?: EvalCaseResult['outcome']['clippingsAfter']
   }
@@ -223,7 +234,7 @@ export function buildJudgePacket(artifact: EvalRunArtifact): JudgePacket {
           ...(m.validUntil ? { validUntil: m.validUntil } : {}),
         })),
       ...(watchedMemories === undefined ? {} : { watchedMemories }),
-      ...((r.outcome.ace4 || r.outcome.backgroundTasks?.length
+      ...((r.outcome.ace3 !== undefined || r.outcome.ace4 !== undefined || r.outcome.backgroundTasks?.length
         || r.outcome.schedulesAfter?.length
         || r.outcome.approvalsAfter?.length
         || r.outcome.sessionFilesAfter?.length
@@ -235,7 +246,28 @@ export function buildJudgePacket(artifact: EvalRunArtifact): JudgePacket {
         || r.outcome.clippingsAfter?.length)
         ? {
             runtimeSummary: {
-              ...(r.outcome.ace4 ? { skillNotices: r.outcome.ace4.notices.map(({ name,summary,bullets }) => ({ name,summary,bullets })) } : {}),
+              ...(r.outcome.ace3 !== undefined || r.outcome.ace4 !== undefined
+                ? {
+                    toolCalls: r.toolTraces.map((t) => ({
+                      turnIndex: t.turnIndex,
+                      toolName: t.toolName,
+                      args: t.args,
+                      isError: t.isError,
+                      resultPreview: t.resultPreview.slice(0, 400),
+                    })),
+                    ...((r.outcome.ace3?.steps[0] ?? r.outcome.ace4?.steps[0]) !== undefined
+                      ? { firstStepToolsExposed: r.outcome.ace3?.steps[0] ?? r.outcome.ace4?.steps[0] }
+                      : {}),
+                  }
+                : {}),
+              ...(r.outcome.ace3 !== undefined ? { externalWriteCount: r.outcome.ace3.writes.length } : {}),
+              ...(r.outcome.ace4 !== undefined
+                ? {
+                    savedSkillCount: r.outcome.ace4.skills.length,
+                    skillRunCount: r.outcome.ace4.runs.length,
+                    skillNotices: r.outcome.ace4.notices.map(({ name, summary, bullets }) => ({ name, summary, bullets })),
+                  }
+                : {}),
               ...(r.outcome.backgroundTasks?.length ? { backgroundTasks: r.outcome.backgroundTasks } : {}),
               ...(r.outcome.schedulesAfter?.length ? { schedulesAfter: r.outcome.schedulesAfter } : {}),
               ...(r.outcome.approvalsAfter?.length ? { approvalsAfter: r.outcome.approvalsAfter } : {}),
@@ -273,7 +305,7 @@ export function buildJudgePacket(artifact: EvalRunArtifact): JudgePacket {
       '你是零前情记忆的独立 Gemini 裁判，仅根据下面每道题的 rubric 是非清单逐条核验。',
       '每条 rubric 必须先引用原文/记忆证据（evidence），再给出 pass（true/false）与一句人话 reason。',
       '多轮题请结合 conversationTurns（带 turnIndex 轮次的用户原话与对应回复）逐轮核验；重点关注记忆保护/替换题请核验 watchedMemories 变更前后内容与状态。',
-      '如题包包含 runtimeSummary（含微信发出消息 weixinOutboundMessages、待办 todosAfter、账本 ledgerAfter、剪藏 clippingsAfter 等），请一并作为事实依据核验。',
+      '如题包包含 runtimeSummary（含微信发出消息 weixinOutboundMessages、待办 todosAfter、账本 ledgerAfter、剪藏 clippingsAfter、工具调用轨迹 toolCalls、首步暴露工具 firstStepToolsExposed、外部写入计数 externalWriteCount 等），请一并作为事实依据核验。',
       '请核对邮件收发操作记录 emailTransportLog 和网盘操作记录 driveTransportLog。发送、上传或移动次数为 0 表示未执行相应操作，缺少日志时不得推断次数为 0。',
       '信息不足或模棱两可不得脑补放水；严格按 JudgeVerdictFile JSON 结构输出。',
     ].join('\n'),
@@ -533,7 +565,7 @@ function escapeHtml(raw: string): string {
 function summarizeSuite(
   results: readonly EvalCaseResult[],
   verdicts: Readonly<Record<string, CaseJudgeVerdict>>,
-  suite: 'regression' | 'capability' | 'all',
+  suite: EvalCaseResult['suite'] | 'all',
 ): { total: number; pass: number; fail: number; error: number; pending: number; costCny: number; avgCacheHit: number } {
   const filtered = suite === 'all' ? results : results.filter((r) => r.suite === suite)
   let pass = 0
@@ -583,6 +615,12 @@ export function renderHtmlReport(
   const baseVerdicts = validatedBaseVerdictFile?.verdicts ?? {}
   const baseById = new Map((options.baselineArtifact?.results ?? []).map((r) => [r.caseId, r]))
 
+  const newStats = summarizeSuite(artifact.results, verdicts, 'new')
+  const hardStats = summarizeSuite(artifact.results, verdicts, 'hard')
+  const codePassed = artifact.results.filter(r => r.error === undefined && r.allCodeChecksPassed).length
+  const required = artifact.results.filter(r => r.rubric.length > 0)
+  const judged = required.filter(r => verdicts[r.caseId] !== undefined)
+  const judgePassed = judged.filter(r => verdicts[r.caseId]?.allPassed).length
   const allStats = summarizeSuite(artifact.results, verdicts, 'all')
   const regStats = summarizeSuite(artifact.results, verdicts, 'regression')
   const capStats = summarizeSuite(artifact.results, verdicts, 'capability')
@@ -776,7 +814,8 @@ export function renderHtmlReport(
 </head>
 <body>
   <div class="wrap">
-    <h1>晓灵记忆与上下文 Eval 成绩单</h1>
+    <h1><strong style="background:#193c54;color:white;padding:4px 10px;border-radius:8px">${artifact.mode === 'stub' ? '模拟运行 · stub' : '真实运行 · real'}</strong> 晓灵记忆与上下文 Eval 成绩单</h1>
+    <p>硬判通过 ${codePassed} / ${allStats.total}　|　执行异常 ${allStats.error}　|　独立复判通过 ${judgePassed} / ${judged.length}　|　待复判 ${required.length - judged.length}</p>
     <div class="meta">
       批次：${escapeHtml(artifact.runId)} · 考生模型：${escapeHtml(artifact.providerId)}/${escapeHtml(artifact.modelId)}
       · 裁判：${escapeHtml(validatedVerdictFile?.judgeModel ?? '待独立 Gemini 裁判批卷')}
@@ -798,6 +837,14 @@ export function renderHtmlReport(
         <div class="kpi-label">能力爬坡卷</div>
         <div class="kpi-val">${capStats.pass} / ${capStats.total}</div>
         <div class="kpi-sub">高难度记忆与上下文挑战</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">新增卷</div>
+        <div class="kpi-val">${newStats.pass} / ${newStats.total}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">高难卷</div>
+        <div class="kpi-val">${hardStats.pass} / ${hardStats.total}</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">估算总花费与缓存命中</div>

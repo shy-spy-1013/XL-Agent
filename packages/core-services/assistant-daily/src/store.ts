@@ -53,6 +53,11 @@ export function openDailyStore(path: string): DatabaseSync {
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(kind,keyword)
       ) STRICT;
     `)
+    for (const table of ['todos', 'ledger_entries']) {
+      if (!db.prepare(`PRAGMA table_info(${table})`).all().some(col => col.name === 'version')) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN version INTEGER NOT NULL DEFAULT 1`)
+      }
+    }
     // 每个方向必有不可删除的「其他」，仅首次建表补齐默认和历史分类。
     if (!db.prepare('SELECT 1 FROM ledger_categories LIMIT 1').get()) {
       const now = Date.now()

@@ -19,6 +19,13 @@ function EventDialog({ edit, sources, sessionId, close, done }: {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const { event, cancel } = edit
+  const [dirty, setDirty] = useState(false)
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
+  const requestClose = () => {
+    if (busy) return
+    if (dirty) setConfirmDiscard(true)
+    else close()
+  }
   const [source, setSource] = useState(event?.sourceId ?? 'local')
   const start = event?.startAt ?? Math.ceil((Date.now() + 3600000) / 1800000) * 1800000
   const [end, setEnd] = useState(stamp(event?.endAt ?? start + 3600000))
@@ -58,9 +65,13 @@ function EventDialog({ edit, sources, sessionId, close, done }: {
       setError('未确认操作结果。请刷新核对日程，外部日历可先同步后重试。')
     } finally { setBusy(false) }
   }
-  return <dialog ref={ref} aria-label={heading} onCancel={e => busy ? e.preventDefault() : close()}
+  return <dialog ref={ref} aria-label={heading} onCancel={e => { e.preventDefault(); requestClose() }}
     className="a-card a-text m-auto max-h-[92dvh] w-[min(92vw,420px)] rounded-3xl p-5 text-sm backdrop:bg-black/40">
-    <form onSubmit={submit}>
+    <form onSubmit={submit} onChangeCapture={() => {
+      if (error) setError('')
+      if (!cancel) setDirty(true)
+      setConfirmDiscard(false)
+    }}>
       <fieldset disabled={busy} className="flex min-w-0 flex-col gap-3">
         <header className="flex items-center justify-between"><h2 className="text-base font-semibold">{heading}</h2><span className="a-text-2 text-xs">北京时间</span></header>
         {cancel && event ? <p className={wrap}>确定取消「{safeLabel(event.title)}」吗？{event.linkedScheduleId && '关联提醒也会取消。'}</p> : <>
@@ -84,10 +95,16 @@ function EventDialog({ edit, sources, sessionId, close, done }: {
         </>}
         {source !== 'local' && <p className="a-warn rounded-xl p-3 text-xs">提交后需要你在确认卡上批准，才会更改外部日历。</p>}
         {error && <ErrorBox error={{ message: error, detail: heading + '未完成' }} />}
-        <div className="flex justify-end gap-2">
-          <button type="button" className={secondary} onClick={close}>返回</button>
+        {confirmDiscard ? <div role="alert" data-testid="calendar-discard-confirm" className="a-warn rounded-xl p-3">
+          <p>日程还没保存，确定放弃修改吗？</p>
+          <div className="mt-2 flex flex-wrap justify-end gap-2">
+            <button type="button" className={secondary} onClick={() => setConfirmDiscard(false)}>继续编辑</button>
+            <button type="button" className={secondary} onClick={close}>放弃关闭</button>
+          </div>
+        </div> : <div className="flex justify-end gap-2">
+          <button type="button" className={secondary} onClick={requestClose}>返回</button>
           <button className={primary}>{busy ? '正在提交…' : source !== 'local' ? '提交确认' : cancel ? '确认取消' : '保存日程'}</button>
-        </div>
+        </div>}
       </fieldset>
     </form>
   </dialog>

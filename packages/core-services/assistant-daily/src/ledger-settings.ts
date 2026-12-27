@@ -104,7 +104,7 @@ export class LedgerSettings {
       this.requireCategory(kind, to)
       this.db.prepare('DELETE FROM ledger_categories WHERE kind=? AND name=?').run(kind, from)
     }
-    this.db.prepare('UPDATE ledger_entries SET category=?,updated_at=? WHERE kind=? AND category=?').run(to, now, kind, from)
+    this.db.prepare('UPDATE ledger_entries SET version=version+1,category=?,updated_at=? WHERE kind=? AND category=?').run(to, now, kind, from)
     this.db.prepare('UPDATE ledger_rules SET category=?,updated_at=? WHERE kind=? AND category=?').run(to, now, kind, from)
     if (kind === 'expense') {
       // 同月冲突保留目标金额，其他月份完整迁移。

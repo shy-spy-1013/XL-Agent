@@ -44,6 +44,9 @@ export interface CostDisplayConfig {
 /** 价目表键 = `provider/model`（与 usage_ledger 的 (provider_id, model_id) 对齐）。 */
 export type PriceTable = Record<string, PriceEntry>
 
+export const UNPRICED_MODEL_COST_POLICIES = ['warn', 'block'] as const
+export type UnpricedModelCostPolicy = (typeof UNPRICED_MODEL_COST_POLICIES)[number]
+
 export interface GuardrailThresholds {
   /** 单任务累计 token 上限 T_task（默认 50 万）。 */
   task_token_max: number
@@ -51,6 +54,7 @@ export interface GuardrailThresholds {
   global_token_max: number | null
   /** 全局估算费用上限（美元，null = 不设限，默认关闭，A2）。 */
   global_cost_max_usd: number | null
+  unpriced_model_cost_policy?: UnpricedModelCostPolicy
   /**
    * 请求速率上限（**真实模型 API 请求**次数 / 60s 滑动窗，默认 60）。
    * 本地命令 / 文件读写不计入——限流对象必须是真正花钱的模型调用。
@@ -146,7 +150,11 @@ export function validateGuardrailConfig(raw: unknown): string[] {
     errors.push('thresholds 必须是对象')
   } else {
     for (const key of Object.keys(thresholds)) {
-      if (!(THRESHOLD_KEYS as readonly string[]).includes(key)) errors.push(`未知阈值字段：${key}`)
+      if (key !== 'unpriced_model_cost_policy' && !(THRESHOLD_KEYS as readonly string[]).includes(key)) errors.push(`未知阈值字段：${key}`)
+    }
+    const policy = thresholds.unpriced_model_cost_policy
+    if (policy !== undefined && !UNPRICED_MODEL_COST_POLICIES.some(value => value === policy)) {
+      errors.push('thresholds.unpriced_model_cost_policy 必须为 warn 或 block')
     }
     for (const key of THRESHOLD_KEYS) {
       if (!(key in thresholds)) errors.push(`缺少阈值字段：${key}`)

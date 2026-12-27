@@ -96,6 +96,7 @@ export interface ConfigGuardrailThresholds {
   task_token_max: number
   global_token_max: number | null
   global_cost_max_usd: number | null
+  unpriced_model_cost_policy?: 'warn' | 'block'
   rate_per_minute: number
   tool_failure_streak: number
   single_request_output_max_tokens: number

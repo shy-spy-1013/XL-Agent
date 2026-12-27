@@ -3,6 +3,11 @@ export interface SetFallbackModelResponse {
   fallbackRouteId: string | null
 }
 
+export interface SetCrossProviderFailoverResponse {
+  ok: boolean
+  allowCrossProviderSameModel: boolean
+}
+
 export const MODEL_FAILOVER_NOTICE_RECORD_TYPE = 'plugin:personal/model-failover'
 export interface ModelFailoverNotice {
   turn: number

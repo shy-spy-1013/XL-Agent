@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import type { PersonalSkillView, PersonalSkillRunView, SkillMailRunView, SkillRecordedWrite } from './contract.ts'
 
 const skillsSql = `SELECT id,slug,name,summary,instructions,capabilities_json capabilities,trigger_mode triggerMode,
-  mail_filter_json mailFilter,linked_schedule_id linkedScheduleId,enabled,version,created_at createdAt,
+  mail_filter_json mailFilter,linked_schedule_id linkedScheduleId,linked_schedule_owned linkedScheduleOwned,enabled,version,created_at createdAt,
   updated_at updatedAt,last_run_at lastRunAt,last_run_status lastRunStatus,last_run_summary lastRunSummary FROM personal_skills`
 const mailKey = 'skill_id=? AND account_id=? AND account_epoch=? AND uid_validity=? AND mail_uid=?'
 type MailKey = Pick<SkillMailRunView, 'skillId' | 'accountId' | 'accountEpoch' | 'uidValidity' | 'mailUid'>
@@ -47,6 +47,15 @@ export class AssistantSkillsStore {
         id TEXT PRIMARY KEY, skill_id TEXT NOT NULL, trigger_source TEXT NOT NULL, status TEXT NOT NULL,
         summary TEXT NOT NULL, bullets_json TEXT NOT NULL, recorded_writes_json TEXT NOT NULL, mail_uid INTEGER, created_at INTEGER NOT NULL
       ) STRICT;`)
+    this.transaction(() => {
+      if (!this.db.prepare('PRAGMA table_info(personal_skills)').all().some(c => c.name === 'linked_schedule_owned')) {
+        this.db.exec('ALTER TABLE personal_skills ADD COLUMN linked_schedule_owned INTEGER NOT NULL DEFAULT 1')
+      }
+      if (!this.db.prepare('PRAGMA table_info(skill_runs)').all().some(c => c.name === 'fire_id')) {
+        this.db.exec('ALTER TABLE skill_runs ADD COLUMN fire_id TEXT')
+      }
+      this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS skill_runs_fire_uidx ON skill_runs(fire_id) WHERE fire_id IS NOT NULL')
+    })
   }
   close() { this.db.close() }
   transaction<T>(work: () => T): T {
@@ -63,15 +72,17 @@ export class AssistantSkillsStore {
   skills(filter?: { by: 'id' | 'linked_schedule_id' | 'slug'; value: string }): PersonalSkillView[] {
     const query = filter ? ' WHERE ' + filter.by + '=?' : ' ORDER BY updated_at DESC,rowid DESC'
     return this.db.prepare(skillsSql + query).all(...(filter ? [filter.value] : [])).map(r =>
-      ({ ...r, enabled: !!r.enabled, capabilities: JSON.parse(String(r.capabilities)), mailFilter: JSON.parse(String(r.mailFilter)) } as PersonalSkillView))
+      ({ ...r, linkedScheduleOwned: !!r.linkedScheduleOwned, enabled: !!r.enabled, capabilities: JSON.parse(String(r.capabilities)), mailFilter: JSON.parse(String(r.mailFilter)) } as PersonalSkillView))
   }
   save(s: PersonalSkillView) {
-    this.db.prepare(`INSERT INTO personal_skills VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    this.db.prepare(`INSERT INTO personal_skills (id,slug,name,summary,instructions,capabilities_json,trigger_mode,
+      mail_filter_json,linked_schedule_id,enabled,version,created_at,updated_at,last_run_at,last_run_status,last_run_summary,
+      linked_schedule_owned) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET slug=excluded.slug,name=excluded.name,summary=excluded.summary,instructions=excluded.instructions,
         capabilities_json=excluded.capabilities_json,trigger_mode=excluded.trigger_mode,mail_filter_json=excluded.mail_filter_json,
-        linked_schedule_id=excluded.linked_schedule_id,enabled=excluded.enabled,version=excluded.version,updated_at=excluded.updated_at`)
+        linked_schedule_id=excluded.linked_schedule_id,linked_schedule_owned=excluded.linked_schedule_owned,enabled=excluded.enabled,version=excluded.version,updated_at=excluded.updated_at`)
       .run(s.id,s.slug,s.name,s.summary,s.instructions,JSON.stringify(s.capabilities),s.triggerMode,s.mailFilter && JSON.stringify(s.mailFilter),
-        s.linkedScheduleId,Number(s.enabled),s.version,s.createdAt,s.updatedAt,s.lastRunAt,s.lastRunStatus,s.lastRunSummary)
+        s.linkedScheduleId,Number(s.enabled),s.version,s.createdAt,s.updatedAt,s.lastRunAt,s.lastRunStatus,s.lastRunSummary,Number(s.linkedScheduleOwned !== false))
   }
   remove(id: string) { this.db.prepare('DELETE FROM personal_skills WHERE id=?').run(id) }
   cursor(id: string, epoch: number) {
@@ -103,12 +114,35 @@ export class AssistantSkillsStore {
         .run(r.id,...key(r),r.beijingDay,r.stage,r.reason,r.summary,r.createdAt).changes === 1
     })
   }
+  claimFire(fireId: string, skillId: string, id: string, now: number) {
+    return this.db.prepare(`INSERT INTO skill_runs
+      (id,skill_id,trigger_source,status,summary,bullets_json,recorded_writes_json,created_at,fire_id)
+      VALUES (?,?,'schedule','running','','[]','[]',?,?)
+      ON CONFLICT(fire_id) WHERE fire_id IS NOT NULL DO NOTHING`).run(id,skillId,now,fireId).changes === 1
+  }
+
+  findByFireId(fireId: string) {
+    const row = this.db.prepare(`SELECT id,skill_id skillId,trigger_source triggerSource,status,summary,bullets_json bullets,
+      recorded_writes_json recordedWrites,mail_uid mailUid,created_at createdAt FROM skill_runs WHERE fire_id=?`).get(fireId)
+    if (!row) return undefined
+    if (row.status === 'running') return { status: 'running' as const, id: String(row.id) }
+    return { ...row, bullets: JSON.parse(String(row.bullets)), recordedWrites: JSON.parse(String(row.recordedWrites)) } as PersonalSkillRunView
+  }
+
   record(run: PersonalSkillRunView) {
     this.transaction(() => {
       const writes = JSON.stringify(run.recordedWrites)
-      this.db.prepare('INSERT INTO skill_runs VALUES (?,?,?,?,?,?,?,?,?)').run(run.id,run.skillId,run.triggerSource,run.status,
+      this.db.prepare(`INSERT INTO skill_runs
+        (id,skill_id,trigger_source,status,summary,bullets_json,recorded_writes_json,mail_uid,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,summary=excluded.summary,
+        bullets_json=excluded.bullets_json,recorded_writes_json=excluded.recorded_writes_json,created_at=excluded.created_at
+        WHERE skill_runs.status='running'`).run(run.id,run.skillId,run.triggerSource,run.status,
         run.summary,JSON.stringify(run.bullets),writes,run.mailUid,run.createdAt)
-      this.db.prepare('DELETE FROM skill_runs WHERE rowid IN (SELECT rowid FROM skill_runs ORDER BY created_at DESC,rowid DESC LIMIT -1 OFFSET 200)').run()
+      // 只裁剪旧回执，保留定时触发编号，避免旧派发重放。
+      const expired = `SELECT rowid FROM skill_runs WHERE status!='running' ORDER BY created_at DESC,rowid DESC LIMIT -1 OFFSET 200`
+      this.db.prepare(`DELETE FROM skill_runs WHERE fire_id IS NULL AND rowid IN (${expired})`).run()
+      this.db.prepare(`UPDATE skill_runs SET recorded_writes_json='[]',bullets_json='[]',summary=''
+        WHERE fire_id IS NOT NULL AND summary!='' AND rowid IN (${expired})`).run()
       this.db.prepare('UPDATE personal_skills SET last_run_at=?,last_run_status=?,last_run_summary=? WHERE id=?')
         .run(run.createdAt,run.status,run.summary,run.skillId)
       if (run.triggerSource === 'mail') this.db.prepare('UPDATE skill_mail_runs SET stage=?,reason=?,summary=?,recorded_writes_json=? WHERE id=?')
@@ -119,7 +153,7 @@ export class AssistantSkillsStore {
   runs(skillId?: string, limit = 50): PersonalSkillRunView[] {
     return this.db.prepare(`SELECT id,skill_id skillId,trigger_source triggerSource,status,summary,bullets_json bullets,
       recorded_writes_json recordedWrites,mail_uid mailUid,created_at createdAt FROM skill_runs
-      WHERE (? IS NULL OR skill_id=?) ORDER BY created_at DESC,rowid DESC LIMIT ?`)
+      WHERE status!='running' AND (? IS NULL OR skill_id=?) ORDER BY created_at DESC,rowid DESC LIMIT ?`)
       .all(skillId ?? null,skillId ?? null,Math.min(200,Math.max(1,Math.trunc(limit) || 1)))
       .map(r => ({ ...r, bullets: JSON.parse(String(r.bullets)), recordedWrites: JSON.parse(String(r.recordedWrites)) } as PersonalSkillRunView))
   }
@@ -130,15 +164,43 @@ export class AssistantSkillsStore {
       if (row) return JSON.parse(String(row.item))
     }
   }
+  private saveWrite(write: SkillRecordedWrite) {
+    for (const table of ['skill_runs', 'skill_mail_runs']) {
+      this.db.prepare(`UPDATE ${table} SET recorded_writes_json=json_set(recorded_writes_json,'$['||j.key||']',json(?))
+        FROM (SELECT r.id,j.key FROM ${table} r,json_each(r.recorded_writes_json) j WHERE json_extract(j.value,'$.writeId')=?) j
+        WHERE ${table}.id=j.id`).run(JSON.stringify(write), write.writeId)
+    }
+    return write
+  }
+
+  claimWriteUndo(writeId: string, now: number) {
+    return this.transaction(() => {
+      const write = this.findWrite(writeId)
+      if (!write || write.undone || (write.undoState && !['idle','undoing'].includes(write.undoState))) return undefined
+      const recovering = write.undoState === 'undoing'
+      // 给在途操作保留短租约。过期重试只能做同样的条件撤销，旧持有者不能覆盖新结论。
+      if (recovering && write.undoUpdatedAt !== undefined && now - write.undoUpdatedAt < 30_000) return undefined
+      this.saveWrite({ ...write, undoState: 'undoing', undoUpdatedAt: now })
+      return { write, recovering, claimedAt: now }
+    })
+  }
+
+  finishWriteUndo(writeId: string, result: {
+    claimedAt: number; now: number; status: 'undone' | 'missing' | 'conflict'; conflict?: SkillRecordedWrite['undoConflict']; note?: string
+  }) {
+    return this.transaction(() => {
+      const write = this.findWrite(writeId)
+      if (!write || write.undoState !== 'undoing' || write.undoUpdatedAt !== result.claimedAt) return write
+      return this.saveWrite({ ...write, undone: result.status === 'undone', undoState: result.status,
+        undoConflict: result.conflict, undoUpdatedAt: result.now, undoNote: result.note })
+    })
+  }
+
   markWriteUndone(id: string) {
     return this.transaction(() => {
       const write = this.findWrite(id)
-      if (!write || write.undone) return false
-      for (const table of ['skill_runs','skill_mail_runs']) {
-        this.db.prepare(`UPDATE ${table} SET recorded_writes_json=json_set(recorded_writes_json,'$['||j.key||'].undone',json('true'))
-          FROM (SELECT r.id,j.key FROM ${table} r,json_each(r.recorded_writes_json) j WHERE json_extract(j.value,'$.writeId')=?) j
-          WHERE ${table}.id=j.id`).run(id)
-      }
+      if (!write || write.undone || (write.undoState && write.undoState !== 'idle')) return false
+      this.saveWrite({ ...write, undone: true, undoState: 'undone', undoUpdatedAt: Date.now() })
       return true
     })
   }

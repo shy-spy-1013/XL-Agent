@@ -1,5 +1,9 @@
+import type { AssistantTaskView } from '@personal/assistant-tasks/contract'
+import { findTaskSourceSeq, formatQuotePreview } from './message-threading.ts'
+import { clearComposerDraft, draftPersistHint, readComposerDraft, writeComposerDraft } from './ComposerDraft.ts'
 import { approvalTitle } from './calendar-api.ts'
 import { AssistantOrb } from './AssistantOrb.tsx'
+import { reflectTheme, useTabMotion } from './surface-motion.ts'
 import { truncateGraphemes, type ReplyQuoteMeta } from '@personal/event-bus/reply-quote'
 import { ReplyArrow, type ComposerQuoteTarget } from './ReplyQuoteLine.tsx'
 import type { AttachFileInput, AttachImageResponse } from '@personal/event-bus/board-contract'
@@ -83,10 +87,10 @@ const SETTINGS_SUBTABS: readonly { id: SettingsSubTab; label: string }[] = [
   { id: 'voice', label: '语音与分享' },
 ]
 
-const SUGGESTIONS: readonly { label: string; prompt: string }[] = [
-  { label: '今天 AI 圈有什么大事', prompt: '今天 AI 圈有什么值得关注的新动态？' },
-  { label: '帮我理清一个想法', prompt: '帮我梳理一下这周最该优先推进的 3 件事' },
-  { label: '列一张简明对比表', prompt: '对比一下我常用工具的优缺点，用简表给我看' },
+const SUGGESTIONS: readonly { icon: string; label: string; prompt: string }[] = [
+  { icon: 'sun', label: '今天 AI 圈有什么大事', prompt: '今天 AI 圈有什么值得关注的新动态？' },
+  { icon: 'spark', label: '帮我理清一个想法', prompt: '帮我梳理一下这周最该优先推进的 3 件事' },
+  { icon: 'grid', label: '列一张简明对比表', prompt: '对比一下我常用工具的优缺点，用简表给我看' },
 ]
 
 /** 等新创建/切换的会话拿到初始快照并回到 live 再投递首条消息，防止 session/switching 竞态拒收。 */
@@ -388,9 +392,11 @@ export function AssistantShell() {
     void fetchCatalog()
   }, [currentSessionId, fetchCatalog])
 
+  const settingsTabs = useTabMotion(tab === 'settings' ? settingsSubTab : null)
+  const dockTabs = useTabMotion(dock)
   useLayoutEffect(() => { writeAssistantTheme(theme) }, [theme])
   const toggleTheme = useCallback(() => {
-    setTheme(current => current === 'light' ? 'dark' : 'light')
+    reflectTheme(() => setTheme(current => current === 'light' ? 'dark' : 'light'))
   }, [])
 
   const ensureAssistantChat = useCallback(async (): Promise<string | null> => {
@@ -437,7 +443,7 @@ export function AssistantShell() {
     }
   }, [mainAssistantSession])
 
-  const selectChat = useCallback((sessionId: string) => {
+  const selectChat = useCallback((sessionId: string, task?: AssistantTaskView) => {
     setShellError(null)
     const isLegacyTarget = sessionId !== mainAssistantSession?.sessionId
       && assistantSessions.some(entry => entry.sessionId === sessionId)
@@ -445,11 +451,17 @@ export function AssistantShell() {
       setLegacyJump({ sessionId })
       setTab('legacy')
     }
-    void useSessionStore.getState().selectSession(sessionId).then((ok) => {
+    void useSessionStore.getState().selectSession(sessionId).then(async (ok) => {
       if (!ok) return
       setPendingNewChat(false)
       setDrawerOpen(false)
       setTab(isLegacyTarget ? 'legacy' : 'chat')
+      if (!task || !await waitForSessionReady(sessionId)) return
+      const session = useSessionStore.getState()
+      const chat = useChatStore.getState().chat
+      if (session.currentSessionId !== sessionId || chat.topic !== session.currentTopic) return
+      const seq = findTaskSourceSeq(task, chat)
+      if (seq !== undefined) useMessageLocate.getState().request({ sessionId, seq, query: task.title })
     })
   }, [assistantSessions, mainAssistantSession])
 
@@ -584,6 +596,7 @@ export function AssistantShell() {
       data-testid="assistant-shell"
       data-mode="assistant"
       data-assistant-theme={theme}
+      data-section={tab}
       data-store-session-id={currentSessionId ?? ''}
       data-sidebar-docked={sidebarDocked ? 'true' : 'false'}
       className={`${theme === 'dark' ? 'dark ' : ''}a-bg a-text relative flex h-full min-h-0 w-full flex-row overflow-hidden`}
@@ -756,7 +769,7 @@ export function AssistantShell() {
         {tab === 'tasks' ? (
           <AssistantTasksView
             onBackToChat={returnToMainChat}
-            onOpenSession={(sessionId) => selectChat(sessionId)}
+            onOpenSession={selectChat}
             onDispatchExample={(promptText) => {
               returnToMainChat()
               setComposerSignal((prev) => ({ seq: (prev?.seq ?? 0) + 1, text: promptText, autoSend: true }))
@@ -799,6 +812,7 @@ export function AssistantShell() {
               </header>
               <div
                 role="tablist"
+                ref={settingsTabs}
                 aria-label="设置分组"
                 data-testid="assistant-settings-subtabs"
                 className="a-surface-2 a-border grid grid-cols-3 gap-1 rounded-2xl border p-1 sm:grid-cols-5 sm:rounded-full"
@@ -881,10 +895,22 @@ export function AssistantShell() {
             <button className="a-hover rounded-xl p-3" data-testid="dock-close" aria-label="收起工作台" onClick={() => changeDock(null)}>{shellIcon('close', 'size-4')}</button>
           </div>
         </header>
-        <div role="tablist" aria-label="工作台分组" className="a-border flex shrink-0 gap-1.5 overflow-x-auto scroll-smooth border-b px-3 py-2.5">
+        <div role="tablist" ref={dockTabs} aria-label="工作台分组" className="a-border flex shrink-0 gap-1.5 overflow-x-auto scroll-smooth border-b px-3 py-2.5">
           {(Object.keys(tabs) as DockTab[]).map(key =>
             <button key={key} role="tab" aria-selected={key === dock} data-testid={'dock-' + key}
               className={'min-h-10 grow shrink-0 whitespace-nowrap rounded-xl px-2 text-xs font-medium ' + (key === dock ? 'a-primary' : 'a-text-2 a-hover')}
+              tabIndex={key === dock ? 0 : -1}
+              onKeyDown={event => {
+                const order = Object.keys(tabs) as DockTab[]
+                const index = order.indexOf(key)
+                const offset = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0
+                const next = event.key === 'Home' ? 0 : event.key === 'End' ? order.length - 1
+                  : offset ? (index + offset + order.length) % order.length : -1
+                if (next < 0) return
+                event.preventDefault()
+                changeDock(order[next])
+                dockTabs.current?.querySelectorAll<HTMLButtonElement>('[role=tab]')[next]?.focus()
+              }}
               onClick={() => changeDock(key)}>
               {tabs[key]}
               {key === 'todo' && feed.count > 0 && <span> ({feed.count > 99 ? '99+' : feed.count})</span>}
@@ -917,7 +943,7 @@ export function AssistantShell() {
           onClose={() => setDrawerOpen(false)}
         />
       ) : null}
-      <AssistantTaskDetailModal onOpenSession={(sessionId) => selectChat(sessionId)} />
+      <AssistantTaskDetailModal onOpenSession={selectChat} />
       {friendLoaded && <WelcomeUpgradeModal />}
     </div>
   )
@@ -1180,7 +1206,10 @@ function ChatTab(props: {
   const selectModel = useSettingsStore((state) => state.selectModel)
   const providers = useProviderStore((state) => state.providers)
   const credentials = useProviderStore((state) => state.credentials)
-  const [text, setText] = useState('')
+  const draftKey = (props.pendingNewChat ? null : props.activeSessionId) ?? 'assistant-main'
+  const [loadedKey, setLoadedKey] = useState(draftKey)
+  const [text, setText] = useState(() => readComposerDraft(draftKey)?.text ?? '')
+  const [draftHint, setDraftHint] = useState('')
   const [pending, setPending] = useState<PendingAttachment[]>([])
   const [pendingFiles, setPendingFiles] = useState<PendingFileAttachment[]>([])
   const [sending, setSending] = useState(false)
@@ -1231,6 +1260,47 @@ function ChatTab(props: {
     && (props.pendingNewChat || props.activeSessionId === null || (chat.messages.length === 0 && chat.approvalNotices.length === 0 && queuedMessages.length === 0))
     && !turnRunning
 
+  useLayoutEffect(() => {
+    if (loadedKey !== draftKey) {
+      const saved = readComposerDraft(draftKey)
+      const firstConnection = loadedKey === 'assistant-main'
+      setText(saved?.text ?? (firstConnection ? text : ''))
+      if (firstConnection) clearComposerDraft(loadedKey)
+      setLoadedKey(draftKey)
+      return
+    }
+    const flush = () => {
+      if (!text) {
+        clearComposerDraft(draftKey)
+        return ''
+      }
+      const result = writeComposerDraft(draftKey, { text, attachments: [] })
+      return result.saved ? '' : draftPersistHint(result.reason)
+    }
+    setDraftHint(flush())
+    window.addEventListener('pagehide', flush)
+    return () => window.removeEventListener('pagehide', flush)
+  }, [draftKey, loadedKey, text])
+
+  useLayoutEffect(() => {
+    const area = textareaRef.current
+    if (!area) return
+    const resize = () => {
+      if (!area.clientWidth) return
+      area.style.height = 'auto'
+      area.style.overflowY = 'hidden'
+      const height = area.scrollHeight
+      area.style.height = Math.min(200, height) + 'px'
+      area.style.overflowY = height > 200 ? 'auto' : 'hidden'
+    }
+    resize()
+    const observer = new ResizeObserver(entries => {
+      if (entries[0]?.contentRect.width) resize()
+    })
+    observer.observe(area)
+    return () => observer.disconnect()
+  }, [text, empty, props.visible])
+
   // 步骤 2：切换会话或服务端已把排队消息合批/单独落入会话日志后，自动消掉本地「排队中」气泡。
   useEffect(() => {
     setQueuedMessages([])
@@ -1279,6 +1349,10 @@ function ChatTab(props: {
         flashAvailable: friend && !usingOwnerModel ? false : flashVisionAvailable,
       })
   const canAttachImage = visionMode !== 'unavailable'
+  const limits = '图片 ≤32MB，文档/文本/压缩包 ≤20MB，单次最多 5 个'
+  const attachmentHint = '添加附件（' + (canAttachImage
+    ? visionMode === 'flash-proxy' ? '图片由 DeepSeek Flash 代看，' : ''
+    : '当前模型不支持识图，') + '支持 PDF、Word、Excel、PPT、ZIP、文本。' + limits + '）'
   // 引导时即使默认主题先到，也不把它当成一次用户切换对话。
   const effectiveSessionKey = props.pendingNewChat ? '__pending__' : (props.activeSessionId ?? '__none__')
   const meterSessionId = props.pendingNewChat ? null : props.activeSessionId
@@ -1324,7 +1398,6 @@ function ChatTab(props: {
     }
     if (previousKey === '__none__' || previousKey === effectiveSessionKey) return
     uploadSeq.current += 1
-    setText('')
     setSharedImage(undefined)
     setNotice(null)
     setUploading(false)
@@ -1668,6 +1741,7 @@ function ChatTab(props: {
   const composerCapsule = (
     <div
       data-testid="assistant-composer"
+      data-dragging={dragActive}
       onDragEnter={(event: DragEvent<HTMLDivElement>) => {
         if (locked || !event.dataTransfer.types.includes('Files')) return
         event.preventDefault()
@@ -1699,7 +1773,7 @@ function ChatTab(props: {
         <div data-testid="composer-quote-bar" className="a-surface-2 a-text-2 mb-2 flex min-w-0 items-start gap-2 rounded-2xl px-3 py-2">
           <span className="mt-1 shrink-0"><ReplyArrow /></span>
           <span title={pendingQuote.snippet} className="line-clamp-3 min-w-0 flex-1 whitespace-pre-wrap text-sm leading-5 [overflow-wrap:anywhere]">
-            {pendingQuote.snippet}
+            {formatQuotePreview(pendingQuote.snippet)}
           </span>
           <button
             type="button"
@@ -1710,6 +1784,7 @@ function ChatTab(props: {
           >×</button>
         </div>
       )}
+      {draftHint && <p role="status" className="a-text-2 mb-2 text-xs">{draftHint}</p>}
       {voice.status}
       {sharedImage && <div className="a-surface-2 mb-2 flex flex-wrap items-center gap-2 rounded-xl p-2 text-xs">
         <span className="min-w-0 flex-1 truncate">待确认图片 · {sharedImage.name}</span>
@@ -1790,6 +1865,7 @@ function ChatTab(props: {
         <textarea
           ref={textareaRef}
           data-testid="assistant-composer-input"
+          aria-label="给晓灵的消息"
           rows={empty ? 2 : 1}
           value={text}
           disabled={locked}
@@ -1810,8 +1886,8 @@ function ChatTab(props: {
               if (!locked && !busy && !hasBusyFiles) void send()
             }
           }}
-          placeholder={quotaOver ? '本月额度已用完' : locked ? '当前对话已归档只读…' : (empty ? '问一句，或者拖入文档 / 图片…' : '继续聊聊…')}
-          className="max-h-36 min-h-10 w-full resize-none bg-transparent px-1.5 py-1 text-[15px] leading-relaxed a-text placeholder:opacity-45 focus:outline-none disabled:opacity-50"
+          placeholder={quotaOver ? '本月额度已用完' : locked ? '当前对话已归档只读…' : (empty ? '问一句，或拖入附件。' + limits : '继续聊聊…')}
+          className="max-h-[200px] min-h-10 w-full resize-none bg-transparent px-1.5 py-1 text-[15px] leading-relaxed a-text placeholder:opacity-45 focus:outline-none disabled:opacity-50"
         />
         <div className="mt-1 flex items-center justify-between gap-2 pt-1.5">
           <div className="flex min-w-0 items-center gap-1">
@@ -1821,16 +1897,8 @@ function ChatTab(props: {
               data-vision-supported={canAttachImage ? 'true' : 'false'}
               data-vision-mode={visionMode}
               data-image-attach-enabled={canAttachImage ? 'true' : 'false'}
-              aria-label={canAttachImage
-                ? (visionMode === 'flash-proxy'
-                    ? '添加附件（支持图片由 DeepSeek Flash 代看、PDF、Word、Excel、PPT、ZIP、文本）'
-                    : '添加附件（支持图片、PDF、Word、Excel、PPT、ZIP、文本）')
-                : '添加附件（当前模型不支持识图，支持 PDF、Word、Excel、PPT、ZIP、文本）'}
-              title={canAttachImage
-                ? (visionMode === 'flash-proxy'
-                    ? '支持图片（将由 DeepSeek Flash 代看）、PDF、Word、Excel、PPT、ZIP、文本'
-                    : '支持图片、PDF、Word、Excel、PPT、ZIP、文本')
-                : '当前模型不支持识图，无法添加图片（仍支持 PDF、Word、Excel、PPT、ZIP、文本）'}
+              aria-label={attachmentHint}
+              title={attachmentHint}
               disabled={locked}
               onClick={() => fileRef.current?.click()}
               className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full a-text-2 a-hover transition-colors disabled:cursor-not-allowed disabled:opacity-40"
@@ -1858,12 +1926,15 @@ function ChatTab(props: {
             <button
               type="submit"
               data-testid="assistant-send"
+              data-pending={!props.loadFailed && (busy || hasBusyFiles)}
               aria-label="发送"
               title={hasBusyFiles ? '附件还在读取' : '发送'}
               disabled={locked || busy || hasBusyFiles || (text.trim().length === 0 && pending.length === 0 && readyFileRefs.length === 0)}
               className="a-primary inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-opacity hover:opacity-85 disabled:opacity-25"
             >
-              {shellIcon('arrow-up', 'h-[17px] w-[17px]')}
+              {busy || hasBusyFiles
+                ? <span className="xl-dots" aria-hidden="true"><i /><i /><i /></span>
+                : shellIcon('arrow-up', 'h-[17px] w-[17px]')}
             </button>
           </div>
         </div>
@@ -1892,7 +1963,7 @@ function ChatTab(props: {
             {archivedBanner === null ? null : <div className="mb-3.5 w-full">{archivedBanner}</div>}
             {noKeyPill === null ? null : <div className="mb-3.5 w-full">{noKeyPill}</div>}
             {composerCapsule}
-            <div className="mt-5 flex w-full flex-wrap items-center justify-center gap-2">
+            <div className="xl-starters mt-5 flex w-full flex-wrap items-center justify-center gap-2">
               {SUGGESTIONS.map((item, index) => (
                 <button
                   key={item.label}
@@ -1902,6 +1973,7 @@ function ChatTab(props: {
                   onClick={() => { void send(item.prompt) }}
                   className="a-border a-text-2 a-hover min-h-10 rounded-full border px-3.5 text-xs transition-colors disabled:opacity-45"
                 >
+                  {shellIcon(item.icon, 'size-4')}
                   {item.label}
                 </button>
               ))}

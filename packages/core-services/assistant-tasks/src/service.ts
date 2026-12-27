@@ -59,6 +59,7 @@ export type BeforeStartGateResult =
   | { readonly ok: false; readonly message: string; readonly tech?: string }
 
 export interface AssistantTasksServiceOptions {
+  onDispatchOutcome?: (key: string, outcome: { status: 'completed' | 'failed'; detail?: string }) => void
   readonly dbPath: string
   readonly now?: () => number
   readonly maxSteps?: number
@@ -206,7 +207,7 @@ export class AssistantTasksService {
 
   start(): void {
     this.stopped = false
-    this.store.recoverInterruptedTasks(this.now())
+    for (const task of this.store.recoverInterruptedTasks(this.now())) this.reportOutcome(task)
   }
 
   stop(): void {
@@ -425,7 +426,10 @@ export class AssistantTasksService {
     return this.annotateView(updated)
   }
 
+  findByIdempotencyKey(key: string) { return this.store.findByIdempotencyKey(key) }
+
   dispatch(input: {
+    idempotencyKey?: string
     sourceSessionId: string
     sourceSessionTitle: string
     title: string
@@ -441,6 +445,10 @@ export class AssistantTasksService {
     if (this.stopped) throw new AssistantTaskError('后台任务服务当前不可用', 'unavailable')
     if (this.options.runWorker === undefined) throw new AssistantTaskError('后台执行通道尚未装配', 'unavailable')
 
+    if (input.idempotencyKey !== undefined) {
+      const prior = this.findByIdempotencyKey(input.idempotencyKey)
+      if (prior) return this.annotateView(prior)
+    }
     const goal = normalizeMultiLine(input.goal, MAX_GOAL_CHARS)
     if (goal.length === 0) throw new AssistantTaskError('需要写清楚让晓灵去办什么事', 'invalid')
     const title = normalizeSingleLine(input.title, MAX_TITLE_CHARS) || normalizeSingleLine(goal, MAX_TITLE_CHARS)
@@ -459,6 +467,7 @@ export class AssistantTasksService {
       { at: now, elapsedSec: 0, text: '已接入后台任务队列，准备开始执行', state: 'running' },
     ]
     const task = this.store.insertTask({
+      idempotencyKey: input.idempotencyKey,
       id,
       sourceSessionId,
       sourceSessionTitle: normalizeSingleLine(input.sourceSessionTitle, 80) || '晓灵对话',
@@ -479,6 +488,10 @@ export class AssistantTasksService {
       now,
     })
 
+    if (task.id !== id) {
+      if (gate?.ok) gate.release?.()
+      return this.annotateView(task)
+    }
     if (gate?.ok === true && gate.release !== undefined) {
       this.pendingReleases.set(id, gate.release)
     }
@@ -518,14 +531,16 @@ export class AssistantTasksService {
       text: '你已取消这项后台任务',
       state: 'done',
     })
-    return this.annotateView(this.store.updateTask(id, {
+    const cancelled = this.store.updateTask(id, {
       status: 'cancelled',
       currentStepText: '已手动取消',
       coarsePhase: '已取消',
       timeline,
       completedAt: now,
       readAt: now,
-    }, now)!)
+    }, now)!
+    this.reportOutcome(cancelled)
+    return this.annotateView(cancelled)
   }
 
   retry(id: string): AssistantTaskView {
@@ -1003,7 +1018,19 @@ export class AssistantTasksService {
     }
   }
 
+  private reportOutcome(task: AssistantTaskView) {
+    if (!this.options.onDispatchOutcome) return
+    try {
+      const key = this.store.idempotencyKey(task.id)
+      if (key) this.options.onDispatchOutcome(key, {
+        status: task.status === 'done' ? 'completed' : 'failed',
+        detail: task.errorFriendly ?? (task.status === 'cancelled' ? '已取消' : task.summary),
+      })
+    } catch (error) { this.options.onError?.(error) }
+  }
+
   private async emitOrDeferResultNotice(task: AssistantTaskView, elapsedMs: number): Promise<void> {
+    this.reportOutcome(task)
     if (this.options.appendSourceNotice === undefined) return
     const payload: AssistantTaskNoticePayload = {
       kind: 'result',

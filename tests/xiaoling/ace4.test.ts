@@ -256,7 +256,9 @@ it('真实后台执行器只开放声明能力，三类本地新增逐条可撤�
   expect(app.assistantCalendar.list()).toHaveLength(1)
   for (const w of run.recordedWrites) {
     expect((await bus.assistantSkillsUndoWrite(w.writeId)).write?.undone).toBe(true)
-    await expect(bus.assistantSkillsUndoWrite(w.writeId)).rejects.toThrow('已经撤销')
+    await expect(bus.assistantSkillsUndoWrite(w.writeId)).resolves.toMatchObject({
+      status: 'undone', write: { writeId: w.writeId, undone: true, undoState: 'undone' },
+    })
   }
   expect(bus.assistantSkillsListRuns(card.id)[0].recordedWrites.every(w => w.undone)).toBe(true)
   expect(app.assistantDaily.listTodos()).toEqual([])
@@ -265,18 +267,20 @@ it('真实后台执行器只开放声明能力，三类本地新增逐条可撤�
 },20000)
 
 it('定时任务到点读取最新正文、能力与开关，删卡和删定时双向解绑，普通 AI 任务照旧投递',async () => {
-  const { app,bus,adapter,regular,notices } = await setup([finish(notify)])
+  const { app,bus,adapter,regular,notices,deps } = await setup([finish(notify)])
   const card = bus.assistantSkillsSave(weekly)
   const rule = { repeat: 'daily' as const,time: '10:00' }
   const bind = async () => (await bus.assistantSkillsBindSchedule({ skillId: card.id,rule })).linkedScheduleId!
   const id = await bind()
   bus.assistantSkillsSave({ ...card,instructions: '改成最新的流程正文',capabilities: ['calendar'] })
-  await app.assistantSchedule.runNow(id)
+  const fire = await app.assistantSchedule.runNow(id)
+  expect(fire.schedule.lastResult).toBe('completed')
+  expect((await app.assistantSchedule.inspectDispatch(fire.fireId!)).downstream.state).toBe('completed')
   expect(JSON.stringify([adapter.calls[0].system,adapter.calls[0].messages.filter(m => m.role === 'system')])).toContain('改成最新的流程正文')
   expect(adapter.calls[0].tools?.map(t => t.name)).toContain('calendar_list')
   expect(notices()).toHaveLength(1)
   bus.assistantSkillsToggle(card.id,false)
-  await app.assistantSchedule.runNow(id)
+  expect((await app.assistantSchedule.runNow(id)).schedule.lastResult).toBe('skipped')
   expect(bus.assistantSkillsListRuns(card.id)[0].status).toBe('skipped')
   expect(adapter.calls).toHaveLength(1)
   app.assistantSchedule.remove(id)
@@ -288,6 +292,13 @@ it('定时任务到点读取最新正文、能力与开关，删卡和删定时�
   bus.assistantSkillsRemove(card.id)
   expect(app.assistantSchedule.list()).toEqual([])
   const plain = await app.assistantSchedule.create({ kind: 'ai_task',title: '普通',body: '查询',rule })
+  const other = bus.assistantSkillsSave(weekly)
+  const borrowed = await bus.assistantSkillsBindSchedule({ skillId: other.id, scheduleId: plain.id })
+  expect(borrowed.linkedScheduleOwned).toBe(false)
+  bus.assistantSkillsUnbindSchedule(other.id)
+  await invoke(createAssistantTools(deps), 'manage_skill', { action: 'bind_schedule', id: other.id, scheduleId: plain.id })
+  expect(app.assistantSkills.findByScheduleId(plain.id)?.linkedScheduleOwned).toBe(false)
+  bus.assistantSkillsRemove(other.id)
   await app.assistantSchedule.runNow(plain.id)
   expect(regular).toHaveBeenCalledTimes(1)
 },20000)

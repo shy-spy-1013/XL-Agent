@@ -2,6 +2,8 @@
 export {
   DEFAULT_GUARDRAIL_CONFIG,
   GLOBAL_SUSPEND_STRATEGIES,
+  UNPRICED_MODEL_COST_POLICIES,
+  type UnpricedModelCostPolicy,
   asGuardrailConfig,
   validateGuardrailConfig,
   type CostCoverage,
@@ -47,6 +49,7 @@ export {
   GlobalModelAdmissionGuard,
   ModelGuardrailError,
   type AdmissionPreflightInput,
+  type AdmissionPreflightResult,
   type DirectUsageHold,
   type ModelGuardrailErrorCode,
 } from './admission.ts'

@@ -1,10 +1,11 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import { commitsOutput, transientFailure } from './failover.ts'
 import type { FailoverNotice, FailoverStep } from './failover.ts'
-import { ASSISTANT_FALLBACK_MODEL_KEY, MODEL_FAILOVER_NOTICE_RECORD_TYPE, WEB_DEFAULT_SESSION_ID } from '../../../packages/core-services/event-bus/src/session-contract.ts'
+import { ASSISTANT_FALLBACK_MODEL_KEY, ASSISTANT_CROSS_PROVIDER_FAILOVER_KEY, MODEL_FAILOVER_NOTICE_RECORD_TYPE, WEB_DEFAULT_SESSION_ID } from '../../../packages/core-services/event-bus/src/session-contract.ts'
 import { ensureXiaolingMainSession } from './single-stream.ts'
 import type { DegradationCatalogEntry, ProviderCapability } from '@personal/guardrails'
 import { briefingWritingPrompt } from './briefing.ts'
+import { priceOrigin } from '../../../packages/core-services/cost-metering/src/dashboard.ts'
 import { computeRowCostMicroUsd } from '../../../packages/core-services/cost-metering/src/pricing.ts'
 import { createWebSearchTool } from '../../../packages/bundles/assistant/src/tools.ts'
 import type { Watch } from '../../../packages/core-services/assistant-watches/src/index.ts'
@@ -32,7 +33,7 @@ import { ASSISTANT_TASK_WORKER_SETTING_KEY } from '../../../packages/core-servic
 import { persistModelSelection, readModelSelection, type PersistedModelSelection } from '@personal/runtime-core/policy-runtime'
 import { SessionId, type GenerateOptions, type StreamChunk } from '@personal/runtime-core/chat-contract'
 import {
-  correctMeasurementForCjk,
+  correctMeasurementForCjk, buildEffectivePriceTable, estimateGenerateRequestTokens, loadPiAiPriceCatalog, modelPriceKey,
   CostMeteringService,
   DEFAULT_USD_TO_CNY_RATE,
   type CostDashboardPeriod,
@@ -104,6 +105,8 @@ interface LlmSeam {
   resolveModelInfo(provider: string, model: string, signal?: AbortSignal): Promise<{
     context?: { contextWindow: number }
     defaultMaxTokens?: number
+    toolUpdate?: 'in-history' | 'addition-only'
+    toolCalling?: boolean
     reasoning?: { efforts: readonly { id: string }[] }
   }>
   stream?(options: GenerateOptions): AsyncIterable<StreamChunk>
@@ -217,12 +220,6 @@ function probeFactsOf(input: { code?: string; message?: string; status?: number 
   return { errorKind: code.length > 0 ? code : 'unknown' }
 }
 
-function approxRequestTokens(options: GenerateOptions): number {
-  const sysChars = typeof options.system === 'string' ? options.system.length : 0
-  const msgChars = Array.isArray(options.messages) ? JSON.stringify(options.messages).length : 0
-  return Math.max(128, Math.ceil((sysChars + msgChars) / 3))
-}
-
 function toUsageSum(totals: {
   providerId: string; modelId: string; inputTokens: number; outputTokens: number; cachedTokens: number
   reasoningTokens: number; entryCount: number; estimatedEntries: number; unavailableEntries: number
@@ -248,6 +245,7 @@ export class XiaolingRuntime {
   readonly modelProviders: ProviderRegistry
   readonly searchProviderStore: SearchProviderStore
   readonly costMetering: CostMeteringService
+  private readonly unpricedCostWarnings = new Map<string, string | null>()
   readonly visionFallback = new VisionFallbackRegistry()
   readonly flashVisionProxy: FlashVisionProxyService
   private readonly ctx: XiaolingCtx
@@ -255,6 +253,24 @@ export class XiaolingRuntime {
   private readonly now: () => number
   private readonly modelRoutes = { ...BUILTIN_MODEL_ROUTES }
   private readonly guard = new GlobalModelAdmissionGuard()
+  private readonly reservations = new Set<ReturnType<GlobalModelAdmissionGuard['reserve']>>()
+
+  private effectivePrices(config: GuardrailConfig, models: { providerId: string; modelId: string }[] = []) {
+    return buildEffectivePriceTable(config.prices, undefined, config.cost_display?.usd_to_cny_rate,
+      [...models, ...this.reservations])
+  }
+
+  getInFlightSnapshot() {
+    const config = this.latestGuardrailConfig().config
+    const prices = this.effectivePrices(config)
+    return Object.freeze({
+      inFlightTokens: this.guard.inFlightTokens(),
+      inFlightMicroUsd: this.guard.inFlightMicroUsd(prices),
+      inFlightUnpricedCount: [...this.reservations].filter(h => !prices[h.providerId + '/' + h.modelId]
+        && this.costMetering.resolveModelPricing(h.providerId, h.modelId).source === 'unpriced').length,
+    })
+  }
+
   private readonly ownerFallbackTurns = new WeakMap<Session, number>()
   private readonly accountedRequests = new WeakSet<object>()
   private readonly localModelHealthCache = new Map<string, { at: number; value: ProbeClassification & { latencyMs: number } }>()
@@ -404,13 +420,35 @@ export class XiaolingRuntime {
     return parsed.value
   }
 
+  private failoverSetting(key: string, sessionId?: string) {
+    const sid = sessionId ?? this.mainSessionId()
+    let record = getSessionSettingRecord(this.store, sid, key)
+    if (!record && (sid.startsWith('bgt-') || this.isBackgroundTaskSession(sid) || this.isScheduleSession(sid))) {
+      record = getSessionSettingRecord(this.store, this.mainSessionId(), key)
+    }
+    return record
+  }
+
+  readCrossProviderFailover(sessionId?: string): boolean {
+    try {
+      const record = this.failoverSetting(ASSISTANT_CROSS_PROVIDER_FAILOVER_KEY, sessionId)
+      return (record?.value as { enabled?: unknown } | undefined)?.enabled === true
+    } catch {
+      return false
+    }
+  }
+
+  setCrossProviderFailover(sessionId: string, enabled: boolean) {
+    const now = this.now()
+    setSessionSettingRecord(this.store, {
+      sessionId, key: ASSISTANT_CROSS_PROVIDER_FAILOVER_KEY, value: { enabled, updatedAt: now }, now,
+    })
+    return { ok: true, allowCrossProviderSameModel: enabled }
+  }
+
   readFallbackModel(sessionId?: string): string | null {
     try {
-      const sid = sessionId ?? this.mainSessionId()
-      let record = getSessionSettingRecord(this.store, sid, ASSISTANT_FALLBACK_MODEL_KEY)
-      if (!record && (sid.startsWith('bgt-') || this.isBackgroundTaskSession(sid) || this.isScheduleSession(sid))) {
-        record = getSessionSettingRecord(this.store, this.mainSessionId(), ASSISTANT_FALLBACK_MODEL_KEY)
-      }
+      const record = this.failoverSetting(ASSISTANT_FALLBACK_MODEL_KEY, sessionId)
       const route = (record?.value as { routeId?: unknown } | undefined)?.routeId
       return typeof route === 'string' && this.fallbackTarget(route, this.safeProviderTable()) ? route : null
     } catch {
@@ -430,26 +468,31 @@ export class XiaolingRuntime {
   }
 
   /** 先重试主线，只有重试也失败才查询候选凭证。永不消费规划器的同厂商自动替代项。 */
-  private async *failoverSteps(options: GenerateOptions): AsyncGenerator<FailoverStep> {
+  private async *failoverSteps(options: GenerateOptions): AsyncGenerator<FailoverStep & { maxTokens?: number }> {
     const binding = { provider_id: options.provider, model_id: options.model }
     const [retry] = planDegradation({ binding, catalog: [] }).steps
     if (retry?.kind === 'RETRY_MAIN') yield { ...retry, kind: 'RETRY_MAIN' }
     const table = this.safeProviderTable()
     const fallback = this.readFallbackModel(String(options.sessionId))
+    const allowCrossProvider = this.readCrossProviderFailover(String(options.sessionId))
     const target = fallback && this.fallbackTarget(fallback, table)
+    const estimate = estimateGenerateRequestTokens(options)
+    const limits = new Map<string, number>()
     const requirements = {
       streaming: true, tool_calling: !!(options.tools?.length || options.toolHistory?.tools.length),
       ...(countImagesInMessages(options.messages) ? { vision: 'base64' } : {}),
     }
     const candidates: DegradationCatalogEntry[] = []
-    let explicit: FailoverStep | undefined
+    let explicit: (FailoverStep & { maxTokens?: number }) | undefined
     const llm = this.llmSeam()
     if (!llm?.stream) return
     for (const entry of Object.values(table)) {
       const provider = entry.id
       for (const model of entry.models) {
-        const same = model.id === options.model
-        if (same ? provider === options.provider : (!target || provider !== target.provider || model.id !== target.model)) continue
+        if (provider === options.provider && model.id === options.model) continue
+        const isExplicitTarget = !!target && provider === target.provider && model.id === target.model
+        const isCrossSame = model.id === options.model && provider !== options.provider && allowCrossProvider
+        if (!isExplicitTarget && !isCrossSame) continue
         if (!this.fallbackAllowed(table, provider, model.id)) continue
         options.signal?.throwIfAborted()
         try {
@@ -460,26 +503,35 @@ export class XiaolingRuntime {
           if (health.light === 'RED') continue
           const info = await llm.resolveModelInfo(provider, model.id, options.signal)
           if (options.reasoningEffort && !info.reasoning?.efforts.some(e => e.id === options.reasoningEffort)) continue
-          const window = info.context?.contextWindow ?? model.contextWindow
-          if (window && window < approxRequestTokens(options) + (options.maxTokens ?? 0)) continue
-          // 共享 dsh 原生工具/流式适配器。图片和推理档位必须由当前候选显式支持。
+          const official = loadPiAiPriceCatalog().get(modelPriceKey(provider, model.id))
+          const window = info.context?.contextWindow ?? model.contextWindow ?? official?.contextWindow
+          if (!window || !Number.isSafeInteger(window) || window < 1) continue
+          const maxTokens = Math.min(estimate.outputTokens, info.defaultMaxTokens ?? estimate.outputTokens)
+          const required = { ...requirements, context_window_min: estimate.inputTokens + maxTokens }
+          const metadata = model as typeof model & { toolCalling?: boolean; tool_calling?: boolean }
           const capability: ProviderCapability = {
-            streaming: true, tool_calling: true, reasoning_summary: 'unknown',
+            streaming: true, reasoning_summary: 'unknown',
+            // 注册了通道不代表该模型支持工具，须有适配器或精确型号的能力声明。
+            tool_calling: info.toolCalling ?? metadata.toolCalling ?? metadata.tool_calling
+              ?? official?.toolCalling ?? (info.toolUpdate ? true : 'unknown'),
             vision_input: model.modalities?.includes('image') && !this.visionFallback.isModelConfirmedNoVision(provider, model.id)
               ? ['base64'] : [],
             usage_fields: 'unknown', cost_reporting: 'unknown', cancellation: 'unknown',
-            context_window: window ?? 'unknown', adapter_contract_version: '1',
+            context_window: window, adapter_contract_version: '1',
           }
           const route = { provider_id: provider, model_id: model.id }
-          if (same) candidates.push({ ...route, capability, health: health.light })
-          else if (compatCheck(requirements, capability).ok) explicit = { ...route, kind: 'USER_FALLBACK' }
+          if (!compatCheck(required, capability).ok) continue
+          if (isCrossSame) {
+            limits.set(provider, maxTokens)
+            candidates.push({ ...route, capability, health: health.light })
+          } else if (isExplicitTarget) explicit = { ...route, kind: 'USER_FALLBACK', maxTokens }
         } catch {
           // 配置、凭证或能力读取失败时跳过该候选，保留真实上游错误。
         }
       }
     }
     for (const step of planDegradation({ binding, catalog: candidates, requirements }).steps) {
-      if (step.kind === 'CROSS_PROVIDER_SAME_MODEL') yield { ...step, kind: step.kind }
+      if (step.kind === 'CROSS_PROVIDER_SAME_MODEL') yield { ...step, kind: step.kind, maxTokens: limits.get(step.provider_id) }
     }
     if (explicit) yield explicit
   }
@@ -502,12 +554,13 @@ export class XiaolingRuntime {
 
   private async *failoverStream(options: GenerateOptions, next: () => AsyncIterable<StreamChunk>): AsyncGenerator<StreamChunk> {
     const steps = this.failoverSteps(options)
-    let step: FailoverStep | undefined
+    let step: (FailoverStep & { maxTokens?: number }) | undefined
     let reason: FailoverNotice['reason'] = 'OTHER'
     while (true) {
       options.signal?.throwIfAborted()
       const request = step ? this.markAccounted(markAgentLoopRequest({
         ...options, provider: step.provider_id, model: step.model_id,
+        ...(step.maxTokens === undefined ? {} : { maxTokens: step.maxTokens }),
       })) : options
       // 已投影的请求只重入下游钩子。每次独立预占、限速和结算，失败帧的 usage 也单独入账。
       const stream = this.meteredStream(request, step ? () => {
@@ -603,8 +656,7 @@ export class XiaolingRuntime {
         : null
     if (!chat && background === null) return next()
     const runtime = this
-    const estimateIn = approxRequestTokens(options)
-    const estimateOut = typeof options.maxTokens === 'number' && options.maxTokens > 0 ? Math.trunc(options.maxTokens) : 1024
+    const { inputTokens: estimateIn, outputTokens: estimateOut } = estimateGenerateRequestTokens(options)
     return {
       [Symbol.asyncIterator]: () => {
         let iterator: AsyncIterator<StreamChunk> | undefined
@@ -613,25 +665,34 @@ export class XiaolingRuntime {
         let recorded = false
         const settle = (allowUnavailable: boolean): void => {
           if (hold === undefined) return
+          runtime.guard.release(hold)
+          runtime.reservations.delete(hold)
           if (!recorded && (observedUsage !== undefined || allowUnavailable)) {
             recorded = true
             runtime.recordUsage({ sessionId, options, usage: observedUsage, background })
           }
-          runtime.guard.release(hold)
           hold = undefined
         }
         return {
           async next() {
             if (iterator === undefined) {
               const config = runtime.latestGuardrailConfig().config
-              runtime.guard.preflight({
-                config,
-                ledger: runtime.domain.getGlobalUsageByModel().map(toUsageSum),
+              const ledger = runtime.domain.getGlobalUsageByModel()
+              const prices = runtime.effectivePrices(config, [...ledger, { providerId: options.provider, modelId: options.model }])
+              const pricingSource = runtime.costMetering.resolveModelPricing(options.provider, options.model).source
+              if (chat) runtime.unpricedCostWarnings.delete(sessionId)
+              const admission = runtime.guard.preflight({
+                isUnpricedModel: pricingSource === 'unpriced',
+                config: { ...config, prices },
+                ledger: ledger.map(toUsageSum),
                 providerId: options.provider,
                 modelId: options.model,
                 estimateInputTokens: estimateIn,
                 estimateOutputTokens: estimateOut,
               })
+              if (chat && admission.unpricedCostWarning) {
+                runtime.unpricedCostWarnings.set(sessionId, admission.unpricedCostWarning)
+              }
               hold = runtime.guard.reserve({
                 sessionId,
                 providerId: options.provider,
@@ -639,6 +700,7 @@ export class XiaolingRuntime {
                 estimateInputTokens: estimateIn,
                 estimateOutputTokens: estimateOut,
               })
+              runtime.reservations.add(hold)
               try {
                 iterator = next()[Symbol.asyncIterator]()
                 runtime.guard.commitRateSlot(hold)
@@ -1572,7 +1634,7 @@ export class XiaolingRuntime {
     modelId?: string | null
   }): Promise<SessionContextMeterSnapshot> {
     const target = this.resolveSessionActiveModel(input.sessionId, input)
-    return await this.costMetering.getSessionMeterSnapshot({
+    return this.withCoverage(await this.costMetering.getSessionMeterSnapshot({
       sessionId: input.sessionId,
       mode: 'assistant',
       session: this.sessionOf(input.sessionId) ?? null,
@@ -1580,13 +1642,36 @@ export class XiaolingRuntime {
       modelId: target.modelId,
       contextWindowOverride: target.contextWindowOverride,
       reservedCompletionTokens: target.reservedMaxTokens,
-    })
+    }), input.sessionId)
+  }
+
+  private withCoverage(snapshot: SessionContextMeterSnapshot, sessionId: string): SessionContextMeterSnapshot {
+    let pricedCalls = 0
+    let unpricedTokens = 0
+    const { totalCalls } = snapshot.sessionCost
+    const prices = new Map<string, ReturnType<CostMeteringService['resolveModelPricing']>>()
+    const lookup = (provider: string, model: string) => {
+      const key = provider + '/' + model
+      if (!prices.has(key)) prices.set(key, this.costMetering.resolveModelPricing(provider, model))
+      return prices.get(key)!
+    }
+    for (const row of listUsageLedgerBySessionRecords(this.store, sessionId)) {
+      const cost = computeRowCostMicroUsd(row, lookup(row.providerId, row.modelId))
+      if (cost.pricingSource === 'unpriced') unpricedTokens += row.inputTokens + row.cachedTokens + row.outputTokens
+      if (row.mark !== 'unavailable' && cost.costMicroUsd !== null) pricedCalls++
+    }
+    const repliesByTurn = Object.fromEntries(Object.entries(snapshot.repliesByTurn).map(([key, reply]) =>
+      [key, { ...reply, ...priceOrigin(lookup(reply.providerId, reply.modelId), reply.pricingSource) }]))
+    const warning = this.unpricedCostWarnings.get(sessionId)
+    return { ...snapshot, repliesByTurn, sessionCost: { ...snapshot.sessionCost, ...this.getInFlightSnapshot(),
+      ...(warning ? { unpricedCostLimitWarning: warning } : {}),
+      pricedCalls, unpricedTokens, pricedCoveragePercent: totalCalls ? Math.round(100 * pricedCalls / totalCalls) : 0 } }
   }
 
   private buildSessionMeterSync(sessionId: string): SessionContextMeterSnapshot | undefined {
     try {
       const target = this.resolveSessionActiveModel(sessionId)
-      return this.costMetering.getSessionMeterSnapshotSync({
+      return this.withCoverage(this.costMetering.getSessionMeterSnapshotSync({
         sessionId,
         mode: 'assistant',
         session: this.sessionOf(sessionId) ?? null,
@@ -1595,14 +1680,20 @@ export class XiaolingRuntime {
         contextWindowOverride: target.contextWindowOverride,
         reservedCompletionTokens: target.reservedMaxTokens,
         repliesMode: 'latest',
-      })
+      }), sessionId)
     } catch {
       return undefined
     }
   }
 
   getCostDashboard(input?: { period?: CostDashboardPeriod; nowMs?: number }): CostDashboardSnapshot {
-    return this.costMetering.getCostDashboard(input)
+    const snapshot = this.costMetering.getCostDashboard(input)
+    const { thresholds } = this.latestGuardrailConfig().config
+    return {
+      ...snapshot, overview: { ...snapshot.overview, ...this.getInFlightSnapshot() },
+      globalCostMaxUsd: thresholds.global_cost_max_usd,
+      unpricedModelCostPolicy: thresholds.unpriced_model_cost_policy ?? 'warn',
+    }
   }
 
   /** 保存汇率、月预算、自填人民币单价或包月套餐（护栏配置版本追加，乐观版本锁）。 */
@@ -1622,6 +1713,13 @@ export class XiaolingRuntime {
     const patch = input.patch
     if (typeof patch !== 'object' || patch === null || Array.isArray(patch)) {
       throw new XiaolingRuntimeError('patch 必须是对象', 'EXIT_INVALID_COMMAND')
+    }
+    const nextThresholds = { ...current.config.thresholds }
+    if (patch.unpricedModelCostPolicy !== undefined) {
+      if (patch.unpricedModelCostPolicy !== 'warn' && patch.unpricedModelCostPolicy !== 'block') {
+        throw new XiaolingRuntimeError('请选择提醒放行或严格拦截', 'EXIT_INVALID_COMMAND')
+      }
+      nextThresholds.unpriced_model_cost_policy = patch.unpricedModelCostPolicy
     }
     const nextCostDisplay: NonNullable<GuardrailConfig['cost_display']> = { ...(current.config.cost_display ?? {}) }
     if (patch.usdToCnyRate !== undefined) {
@@ -1705,7 +1803,7 @@ export class XiaolingRuntime {
         }
       }
     }
-    const config: GuardrailConfig = { ...current.config, prices: nextPrices, cost_display: nextCostDisplay }
+    const config: GuardrailConfig = { ...current.config, thresholds: nextThresholds, prices: nextPrices, cost_display: nextCostDisplay }
     const note = input.note ?? '费用与单价设置保存'
     const result = this.domain.reviseGuardrailConfig({ config, note })
     if (!result.ok) {
@@ -1718,6 +1816,7 @@ export class XiaolingRuntime {
         : Number(result.result.previousVersion),
       usdToCnyRate: effectiveRate,
       monthlyBudgetCny: nextCostDisplay.monthly_budget_cny ?? null,
+      unpricedModelCostPolicy: nextThresholds.unpriced_model_cost_policy ?? 'warn',
       note,
     }
   }
@@ -1771,6 +1870,8 @@ export class XiaolingRuntime {
       pendingAuthorization: () => undefined,
       isSessionVisionSupported: (sessionId: string) => this.isSessionVisionSupported(sessionId),
       resolveSessionVisionMode: (sessionId: string) => this.resolveSessionVisionMode(sessionId),
+      setCrossProviderFailover: async (enabled: boolean, sessionId?: string) =>
+        this.setCrossProviderFailover(sessionId ?? this.mainSessionId(), enabled),
       setFallbackModel: async (routeId: string | null, sessionId?: string) =>
         this.setFallbackModel(sessionId ?? this.mainSessionId(), routeId),
       modelCatalog: async (sessionId?: string) => {
@@ -1791,6 +1892,7 @@ export class XiaolingRuntime {
           })),
           selection: overview.selection,
           fallbackRouteId: this.readFallbackModel(sessionId),
+          allowCrossProviderSameModel: this.readCrossProviderFailover(sessionId),
           boundWorkspace: overview.boundWorkspace,
           flashVisionAvailable: overview.flashVisionAvailable,
           visionUnsupportedModels: overview.visionUnsupportedModels,

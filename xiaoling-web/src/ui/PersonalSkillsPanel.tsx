@@ -141,12 +141,12 @@ export function PersonalSkillsPanel({ locateSkillId, location }: { locateSkillId
           <button disabled={busy} className={smallButton} onClick={() => setEditor(s)}>编辑</button>
           <button disabled={busy} className={smallButton} onClick={() => void act(() => download(s.id))}>导出 SKILL.md</button>
           {s.linkedScheduleId && <button disabled={busy} className={smallButton} onClick={() => void act(async () => {
-            await skillsApi.unbind(s.id); return '已解除绑定并移除对应定时任务'
-          })}>解绑定时任务</button>}
+            await skillsApi.unbind(s.id); return s.linkedScheduleOwned === false ? '已解除绑定，原定时任务已保留' : '已解绑并移除代建任务'
+          })}>{s.linkedScheduleOwned === false ? '仅解除绑定，保留原定时任务' : '解绑并移除代建任务'}</button>}
           <button disabled={busy} className="a-hover ml-auto rounded-xl p-2 text-xs text-[var(--a-err-text)]" onClick={() => setRemoving(s.id)}>删除</button>
         </div>
         {removing === s.id && <div className="a-warn flex flex-wrap items-center gap-3 rounded-xl p-3 text-sm">
-          <span className="mr-auto">删除这张流程卡{s.linkedScheduleId ? '及关联的定时任务' : ''}？</span>
+          <span className="mr-auto">删除这张流程卡{s.linkedScheduleId ? s.linkedScheduleOwned === false ? '并保留原定时任务' : '及代建的定时任务' : ''}？</span>
           <button disabled={busy} onClick={() => setRemoving('')}>取消</button>
           <button disabled={busy} className={smallButton} onClick={() => void act(async () => {
             await skillsApi.remove(s.id); return '流程卡已删除'
@@ -164,7 +164,9 @@ function Editor({ initial,skills,done,close }: {
 }) {
   const importing = initial === 'import'
   const seed = importing ? blank : initial
-  const linked = skills.find(s => s.id === seed.id)?.linkedScheduleId
+  const original = skills.find(s => s.id === seed.id)
+  const linked = original?.linkedScheduleId
+  const borrowed = original?.linkedScheduleOwned === false
   const current = useAssistantScheduleStore(s => s.items.find(item => item.id === linked))
   const friend = useFriendStore(s => !s.ownerConfirmed || s.account?.role === 'friend')
   const extensions = useAssistantConnectorsStore(s => s.extensions)
@@ -274,9 +276,9 @@ function Editor({ initial,skills,done,close }: {
             onChange={e => patch({ triggerMode: e.target.value as PersonalSkillInput['triggerMode'] })}>
             {Object.entries(triggerNames).map(([id,name]) => <option value={id} key={id}>{name}</option>)}
           </select></label>
-          {linked && draft.triggerMode !== 'schedule' && <p className="a-warn rounded-xl p-2">保存后将移除关联的定时任务。</p>}
+          {linked && draft.triggerMode !== 'schedule' && <p className="a-warn rounded-xl p-2">{borrowed ? '仅解除绑定，保留原定时任务' : '解绑并移除代建任务'}</p>}
           {draft.triggerMode === 'schedule' && (changeTime ? <div className="a-surface-2 space-y-3 rounded-xl p-3">
-            <p>北京时间{linked ? ' · 保存后替换原定时任务' : ''}</p>
+            <p>北京时间{linked ? borrowed ? ' · 修改时间将新建任务，保留原定时任务' : ' · 保存后替换原定时任务' : ''}</p>
             <div className="grid grid-cols-2 gap-2">
               <label>频率<select className={field} value={rule.repeat} onChange={e => setRule({ time: '09:00', weekday: 1, monthDay: 1, ...rule,repeat: e.target.value as AssistantScheduleRule['repeat'] })}>
                 {Object.entries({ daily: '每天', weekdays: '工作日', weekly: '每周', monthly: '每月', once: '仅一次' }).map(([id,name]) => <option key={id} value={id}>{name}</option>)}
