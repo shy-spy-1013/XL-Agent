@@ -166,6 +166,21 @@ function classifyFailure(error: unknown, timedOut: boolean): { friendly: string;
   }
 }
 
+// 执行器可能仍在等待上游响应。中止时释放本地等待，迟到的拒绝也必须被消费。
+async function waitForWorker(worker: Promise<BackgroundTaskWorkerResult>, signal: AbortSignal) {
+  let onAbort: (() => void) | undefined
+  const stopped = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason)
+    if (signal.aborted) onAbort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    return await Promise.race([stopped, worker])
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+  }
+}
+
 interface ActiveRunEntry {
   readonly controller: AbortController
   readonly source: AssistantTaskSource
@@ -190,6 +205,7 @@ export class AssistantTasksService {
     sourceSessionId: string
     payload: AssistantTaskNoticePayload
   }>()
+  private started = false
   private stopped = false
 
   constructor(options: AssistantTasksServiceOptions) {
@@ -206,11 +222,14 @@ export class AssistantTasksService {
   }
 
   start(): void {
-    this.stopped = false
-    for (const task of this.store.recoverInterruptedTasks(this.now())) this.reportOutcome(task)
+    if (this.started || this.stopped) return
+    const recovered = this.store.recoverInterruptedTasks(this.now())
+    this.started = true
+    for (const task of recovered) this.reportOutcome(task)
   }
 
   stop(): void {
+    if (this.stopped) return
     this.stopped = true
     for (const [id, entry] of this.activeRuns.entries()) {
       this.cancelledIds.add(id)
@@ -221,13 +240,7 @@ export class AssistantTasksService {
         // 停机阶段尽力而为
       }
     }
-    for (const release of this.pendingReleases.values()) {
-      try {
-        release()
-      } catch {
-        // 停机阶段尽力而为
-      }
-    }
+    for (const release of this.pendingReleases.values()) this.runSideEffect(release)
     this.pendingReleases.clear()
     this.activeRuns.clear()
     this.deferredNotices.clear()
@@ -357,7 +370,7 @@ export class AssistantTasksService {
       timeline,
     }, now)
     queueMicrotask(() => {
-      void this.pumpQueue()
+      this.pumpQueue()
     })
     return updated === undefined ? undefined : this.annotateView(updated)
   }
@@ -397,32 +410,55 @@ export class AssistantTasksService {
     if (saved === undefined) return undefined
     const elapsedMs = Math.max(0, now - (current.startedAt ?? current.createdAt))
     await this.emitOrDeferResultNotice(saved, elapsedMs)
-    if (this.options.onTaskCompleted !== undefined) {
-      try {
-        await this.options.onTaskCompleted(saved)
-      } catch (error) {
-        this.options.onError?.(error)
-      }
-    }
+    await this.reportCurrentCompletion(saved)
     return this.annotateView(saved)
   }
 
-  private safeNotifySuperseded(taskId: string): void {
+  private async reportCurrentCompletion(task: AssistantTaskView): Promise<void> {
+    if (this.stopped || !this.options.onTaskCompleted) return
     try {
-      void this.options.onTaskSuperseded?.(taskId)
+      // 通知写入期间可能已经重跑。旧结果不能覆盖新一轮的话题摘要。
+      if (this.store.getTask(task.id)?.attempt !== task.attempt) return
+      await this.options.onTaskCompleted(task)
     } catch (error) {
-      this.options.onError?.(error)
+      this.reportError(error)
     }
+  }
+
+  private reportError(error: unknown): void {
+    try {
+      // 诊断回调自身异常时，不能中断清理或产生未处理的拒绝。
+      void Promise.resolve(this.options.onError?.(error)).catch(() => {})
+    } catch { /* 同步诊断异常同样隔离 */ }
+  }
+
+  private runSideEffect(effect: () => void | Promise<void>): void {
+    try {
+      void Promise.resolve(effect()).catch(error => this.reportError(error))
+    } catch (error) {
+      this.reportError(error)
+    }
+  }
+
+  private persistReservedTask(gate: BeforeStartGateResult | undefined, persist: () => AssistantTaskView | undefined) {
+    try {
+      const saved = persist()
+      if (!saved) throw new AssistantTaskError('后台任务保存失败', 'unavailable')
+      return saved
+    } catch (error) {
+      if (gate?.ok && gate.release) this.runSideEffect(gate.release)
+      throw error
+    }
+  }
+
+  private safeNotifySuperseded(taskId: string): void {
+    this.runSideEffect(() => this.options.onTaskSuperseded?.(taskId))
   }
 
   markRead(id: string): AssistantTaskView {
     const updated = this.store.markRead(id, this.now())
     if (updated === undefined) throw new AssistantTaskError('找不到这条后台任务', 'not_found')
-    try {
-      void this.options.onMarkedRead?.(id)
-    } catch (error) {
-      this.options.onError?.(error)
-    }
+    this.runSideEffect(() => this.options.onMarkedRead?.(id))
     return this.annotateView(updated)
   }
 
@@ -466,7 +502,7 @@ export class AssistantTasksService {
     const initialTimeline: AssistantTaskTimelineEntry[] = [
       { at: now, elapsedSec: 0, text: '已接入后台任务队列，准备开始执行', state: 'running' },
     ]
-    const task = this.store.insertTask({
+    const task = this.persistReservedTask(gate, () => this.store.insertTask({
       idempotencyKey: input.idempotencyKey,
       id,
       sourceSessionId,
@@ -486,10 +522,10 @@ export class AssistantTasksService {
       timeline: initialTimeline,
       sourceTurn: input.sourceTurn,
       now,
-    })
+    }))
 
     if (task.id !== id) {
-      if (gate?.ok) gate.release?.()
+      if (gate?.ok && gate.release) this.runSideEffect(gate.release)
       return this.annotateView(task)
     }
     if (gate?.ok === true && gate.release !== undefined) {
@@ -498,7 +534,7 @@ export class AssistantTasksService {
 
     // 通过微任务启动后台队列，确保调用方先写入「dispatched」卡片记录，再产生结果事件。
     queueMicrotask(() => {
-      void this.pumpQueue()
+      this.pumpQueue()
     })
     return this.annotateView(task)
   }
@@ -509,22 +545,6 @@ export class AssistantTasksService {
       return current
     }
     const now = this.now()
-    this.cancelledIds.add(id)
-    this.safeNotifySuperseded(id)
-    if (current.status === 'queued') {
-      const pendingRelease = this.pendingReleases.get(id)
-      this.pendingReleases.delete(id)
-      pendingRelease?.()
-    }
-    const active = this.activeRuns.get(id)
-    if (active !== undefined) {
-      this.activeRuns.delete(id)
-      try {
-        active.controller.abort(new Error('user-cancelled'))
-      } catch {
-        // 忽略中断清理异常
-      }
-    }
     const timeline = appendTimeline(current.timeline, {
       at: now,
       elapsedSec: elapsedSecOf(current.startedAt, now),
@@ -539,6 +559,22 @@ export class AssistantTasksService {
       completedAt: now,
       readAt: now,
     }, now)!
+    this.cancelledIds.add(id)
+    this.safeNotifySuperseded(id)
+    if (current.status === 'queued') {
+      const pendingRelease = this.pendingReleases.get(id)
+      this.pendingReleases.delete(id)
+      if (pendingRelease) this.runSideEffect(pendingRelease)
+    }
+    const active = this.activeRuns.get(id)
+    if (active !== undefined) {
+      this.activeRuns.delete(id)
+      try {
+        active.controller.abort(new Error('user-cancelled'))
+      } catch {
+        // 忽略中断清理异常
+      }
+    }
     this.reportOutcome(cancelled)
     return this.annotateView(cancelled)
   }
@@ -558,16 +594,13 @@ export class AssistantTasksService {
     }
 
     const now = this.now()
-    this.cancelledIds.delete(id)
-    this.deferredNotices.delete(id)
-    this.safeNotifySuperseded(id)
     const timeline = appendTimeline(current.timeline, {
       at: now,
       elapsedSec: 0,
       text: `第 ${current.attempt + 1} 次尝试：已重新加入后台队列`,
       state: 'running',
     })
-    const updated = this.store.updateTask(id, {
+    const updated = this.persistReservedTask(gate, () => this.store.updateTask(id, {
       status: 'queued',
       step: 0,
       currentStepText: '已重新加入队列，准备执行…',
@@ -579,14 +612,17 @@ export class AssistantTasksService {
       readAt: null,
       attempt: current.attempt + 1,
       timeline,
-    }, now)!
+    }, now))
 
+    this.cancelledIds.delete(id)
+    this.deferredNotices.delete(id)
+    this.safeNotifySuperseded(id)
     if (gate?.ok === true && gate.release !== undefined) {
       this.pendingReleases.set(id, gate.release)
     }
 
     queueMicrotask(() => {
-      void this.pumpQueue()
+      this.pumpQueue()
     })
     return this.annotateView(updated)
   }
@@ -671,7 +707,7 @@ export class AssistantTasksService {
         timeline,
       }, now)!
       queueMicrotask(() => {
-        void this.pumpQueue()
+        this.pumpQueue()
       })
       return { mode: 'restarted', deliveredToLiveWorker: true, task: this.annotateView(updated) }
     }
@@ -696,8 +732,6 @@ export class AssistantTasksService {
       if (gate !== undefined && !gate.ok) {
         throw new AssistantTaskError(gate.message, 'budget')
       }
-      this.cancelledIds.delete(id)
-      this.deferredNotices.delete(id)
       const prevFiles = current.files.length > 0
         ? `\n已生成文件：${current.files.map((f) => `${f.name}（fileId=${f.id}）`).join('、')}`
         : ''
@@ -709,7 +743,7 @@ export class AssistantTasksService {
         text: `按新要求顺延续跑：${normalizeSingleLine(instruction, 48)}`,
         state: 'running',
       })
-      const updated = this.store.updateTask(id, {
+      const updated = this.persistReservedTask(gate, () => this.store.updateTask(id, {
         goal: nextGoal,
         ...actionPatch,
         status: 'queued',
@@ -723,12 +757,14 @@ export class AssistantTasksService {
         readAt: null,
         attempt: current.attempt + 1,
         timeline,
-      }, now)!
+      }, now))
+      this.cancelledIds.delete(id)
+      this.deferredNotices.delete(id)
       if (gate?.ok === true && gate.release !== undefined) {
         this.pendingReleases.set(id, gate.release)
       }
       queueMicrotask(() => {
-        void this.pumpQueue()
+        this.pumpQueue()
       })
       return { mode: 'continued-after-done', deliveredToLiveWorker: true, task: this.annotateView(updated) }
     }
@@ -737,8 +773,6 @@ export class AssistantTasksService {
     if (gate !== undefined && !gate.ok) {
       throw new AssistantTaskError(gate.message, 'budget')
     }
-    this.cancelledIds.delete(id)
-    this.deferredNotices.delete(id)
     const nextGoal = appendGoal(current.goal, '【用户调整后重跑】' + instruction)
     const timeline = appendTimeline(current.timeline, {
       at: now,
@@ -746,7 +780,7 @@ export class AssistantTasksService {
       text: `按新方向重新入队：${normalizeSingleLine(instruction, 48)}`,
       state: 'running',
     })
-    const updated = this.store.updateTask(id, {
+    const updated = this.persistReservedTask(gate, () => this.store.updateTask(id, {
       goal: nextGoal,
       ...actionPatch,
       status: 'queued',
@@ -760,12 +794,14 @@ export class AssistantTasksService {
       readAt: null,
       attempt: current.attempt + 1,
       timeline,
-    }, now)!
+    }, now))
+    this.cancelledIds.delete(id)
+    this.deferredNotices.delete(id)
     if (gate?.ok === true && gate.release !== undefined) {
       this.pendingReleases.set(id, gate.release)
     }
     queueMicrotask(() => {
-      void this.pumpQueue()
+      this.pumpQueue()
     })
     return { mode: 'restarted', deliveredToLiveWorker: true, task: this.annotateView(updated) }
   }
@@ -778,49 +814,51 @@ export class AssistantTasksService {
     return count
   }
 
-  private async pumpQueue(): Promise<void> {
-    if (this.stopped || this.options.runWorker === undefined) {
-      return
-    }
-    // 1. 定时 AI 任务独立通道到点直接执行，不占用手动后台任务的 3 并发排队名额。
-    while (!this.stopped) {
-      const nextScheduled = this.store.nextQueuedTask('schedule')
-      if (nextScheduled === undefined) break
-      const releaseForTask = this.pendingReleases.get(nextScheduled.id)
-      this.pendingReleases.delete(nextScheduled.id)
-      void this.runTask(nextScheduled, releaseForTask)
-    }
-    // 2. 手动派发的后台任务按 maxConcurrency（默认 3）并行执行。
-    while (!this.stopped && this.countActiveManualRuns() < this.maxConcurrency) {
-      const nextManual = this.store.nextQueuedTask('manual')
-      if (nextManual === undefined) break
-      const releaseForTask = this.pendingReleases.get(nextManual.id)
-      this.pendingReleases.delete(nextManual.id)
-      void this.runTask(nextManual, releaseForTask)
+  private pumpQueue(): void {
+    const runWorker = this.options.runWorker
+    if (this.stopped || !runWorker) return
+    try {
+      // 定时任务独立执行。手动任务仅在执行器运行期间占用并发名额。
+      for (const source of ['schedule', 'manual'] as const) {
+        while (!this.stopped && (source === 'schedule' || this.countActiveManualRuns() < this.maxConcurrency)) {
+          const next = this.store.nextQueuedTask(source)
+          if (!next) break
+          // 先同步写入运行态，成功后才接管预占、计时器和并发名额。
+          // 持久化异常时退出本轮，保留排队记录与预占，避免重复取同一项。
+          const startedAt = this.now()
+          const claimed = this.store.updateTask(next.id, {
+            status: 'running',
+            startedAt,
+            currentStepText: '正在检索并整理所需资料…',
+            coarsePhase: '正在查资料与整理',
+            timeline: appendTimeline(next.timeline, {
+              at: startedAt,
+              elapsedSec: 0,
+              text: '后台助手已接手，开始多步分析',
+              state: 'running',
+            }),
+          }, startedAt)
+          if (!claimed) throw new AssistantTaskError('后台任务启动失败', 'unavailable')
+          const release = this.pendingReleases.get(next.id)
+          this.pendingReleases.delete(next.id)
+          void this.runTask(claimed, startedAt, runWorker, release).catch(error => this.reportError(error))
+        }
+      }
+    } catch (error) {
+      this.reportError(error)
     }
   }
 
-  private async runTask(initial: AssistantTaskView, releaseReservation?: () => void): Promise<void> {
-    if (this.stopped || this.cancelledIds.has(initial.id)) {
-      releaseReservation?.()
-      return
-    }
-    const precheck = this.store.getTask(initial.id)
-    if (precheck === undefined || precheck.attempt !== initial.attempt || precheck.status !== 'queued') {
-      releaseReservation?.()
-      return
-    }
-    const runWorker = this.options.runWorker
-    if (runWorker === undefined) {
-      releaseReservation?.()
-      return
-    }
-
-    const startedAt = this.now()
+  private async runTask(
+    initial: AssistantTaskView,
+    startedAt: number,
+    runWorker: NonNullable<AssistantTasksServiceOptions['runWorker']>,
+    releaseReservation?: () => void,
+  ): Promise<void> {
     const controller = new AbortController()
     const runEntry: ActiveRunEntry = {
       controller,
-      source: precheck.source,
+      source: initial.source,
       attempt: initial.attempt,
     }
     this.activeRuns.set(initial.id, runEntry)
@@ -833,33 +871,26 @@ export class AssistantTasksService {
 
     let modelInvoked = false
     const workerSessionId = `bgt-${initial.id}-${initial.attempt}`
-    this.store.updateTask(initial.id, {
-      status: 'running',
-      startedAt,
-      currentStepText: '正在检索并整理所需资料…',
-      coarsePhase: '正在查资料与整理',
-      timeline: appendTimeline(initial.timeline, {
-        at: startedAt,
-        elapsedSec: 0,
-        text: '后台助手已接手，开始多步分析',
-        state: 'running',
-      }),
-    }, startedAt)
+    let slotReleased = false
+    const releaseSlot = () => {
+      if (slotReleased) return
+      slotReleased = true
+      clearTimeout(timer)
+      if (this.activeRuns.get(initial.id) === runEntry) this.activeRuns.delete(initial.id)
+      if (!this.stopped) queueMicrotask(() => this.pumpQueue())
+    }
 
     const collectedFiles: SessionFileView[] = [...initial.files]
 
-    const isStaleOrCancelled = (): boolean => {
-      if (this.stopped || this.cancelledIds.has(initial.id)) return true
-      if (controller.signal.aborted && !timedOut) return true
+    const runningTask = (allowTimeout = false): AssistantTaskView | undefined => {
+      if (this.stopped || this.activeRuns.get(initial.id) !== runEntry || this.cancelledIds.has(initial.id)) return
+      if (controller.signal.aborted && !(allowTimeout && timedOut)) return
       const latest = this.store.getTask(initial.id)
-      return latest === undefined
-        || latest.attempt !== initial.attempt
-        || latest.status === 'cancelled'
-        || latest.status === 'waiting_approval'
+      if (latest?.attempt === initial.attempt && latest.status === 'running') return latest
     }
 
     try {
-      const result = await runWorker({
+      const worker = runWorker({
         taskId: initial.id,
         workerSessionId,
         research: {
@@ -869,9 +900,9 @@ export class AssistantTasksService {
             : this.options.researchBudget,
         },
         attempt: initial.attempt,
-        source: precheck.source,
-        scheduleId: precheck.scheduleId,
-        episodeId: precheck.episodeId,
+        source: initial.source,
+        scheduleId: initial.scheduleId,
+        episodeId: initial.episodeId,
         sourceSessionId: initial.sourceSessionId,
         sourceSessionTitle: initial.sourceSessionTitle,
         title: initial.title,
@@ -888,10 +919,9 @@ export class AssistantTasksService {
           }
         },
         onProgress: ({ step, currentStepText, coarsePhase, modelLabel }) => {
-          if (isStaleOrCancelled()) return
+          const cur = runningTask()
+          if (!cur) return
           const now = this.now()
-          const cur = this.store.getTask(initial.id)
-          if (cur === undefined || cur.attempt !== initial.attempt || cur.status === 'cancelled') return
           const nextStep = step !== undefined ? Math.min(cur.maxSteps, Math.max(cur.step, step)) : cur.step
           const lastText = cur.timeline.at(-1)?.text
           const nextTimeline = lastText === currentStepText
@@ -911,30 +941,28 @@ export class AssistantTasksService {
           }, now)
         },
         onFileCreated: (file) => {
-          if (isStaleOrCancelled()) return
+          if (!runningTask()) return
           const existingIdx = collectedFiles.findIndex((item) => item.id === file.id)
           if (existingIdx >= 0) collectedFiles[existingIdx] = file
           else collectedFiles.push(file)
-          const cur = this.store.getTask(initial.id)
-          if (cur !== undefined && cur.attempt === initial.attempt && cur.status !== 'cancelled') {
-            this.store.updateTask(initial.id, { files: collectedFiles }, this.now())
-          }
+          this.store.updateTask(initial.id, { files: collectedFiles }, this.now())
         },
         setModelLabel: (label) => {
-          if (isStaleOrCancelled()) return
-          const cur = this.store.getTask(initial.id)
-          if (cur !== undefined && cur.attempt === initial.attempt && cur.status !== 'cancelled') {
-            this.store.updateTask(initial.id, { modelLabel: label }, this.now())
-          }
+          if (!runningTask()) return
+          this.store.updateTask(initial.id, { modelLabel: label }, this.now())
         },
       })
+      const result = await waitForWorker(worker, controller.signal)
+      clearTimeout(timer)
       if (result.modelInvoked === true) {
         modelInvoked = true
       }
 
-      if (isStaleOrCancelled()) {
+      controller.signal.throwIfAborted()
+      const cur = runningTask()
+      if (!cur) {
         // 朋友版额度守卫：一旦实际调用过大模型，取消不退回轮次。
-        if (!modelInvoked) releaseReservation?.()
+        if (!modelInvoked && releaseReservation) this.runSideEffect(releaseReservation)
         return
       }
 
@@ -943,12 +971,7 @@ export class AssistantTasksService {
         throw new Error('后台任务没有生成任何答复内容')
       }
 
-      if (isStaleOrCancelled()) {
-        if (!modelInvoked) releaseReservation?.()
-        return
-      }
       const completedAt = this.now()
-      const cur = this.store.getTask(initial.id) ?? initial
       const timeline = appendTimeline(cur.timeline, {
         at: completedAt,
         elapsedSec: elapsedSecOf(startedAt, completedAt),
@@ -972,23 +995,20 @@ export class AssistantTasksService {
         readAt: null,
       }, completedAt)!
 
+      releaseSlot()
       await this.emitOrDeferResultNotice(saved, completedAt - startedAt)
-      if (this.options.onTaskCompleted !== undefined) {
-        try {
-          await this.options.onTaskCompleted(saved)
-        } catch (error) {
-          this.options.onError?.(error)
-        }
-      }
+      await this.reportCurrentCompletion(saved)
     } catch (error) {
-      if (isStaleOrCancelled()) {
-        if (!modelInvoked) releaseReservation?.()
+      if (slotReleased) {
+        this.reportError(error)
         return
       }
-      if (!modelInvoked) releaseReservation?.()
+      clearTimeout(timer)
+      if (!modelInvoked && releaseReservation) this.runSideEffect(releaseReservation)
+      const cur = runningTask(true)
+      if (!cur) return
       const completedAt = this.now()
       const { friendly, tech } = classifyFailure(error, timedOut)
-      const cur = this.store.getTask(initial.id) ?? initial
       const timeline = appendTimeline(cur.timeline, {
         at: completedAt,
         elapsedSec: elapsedSecOf(startedAt, completedAt),
@@ -1006,27 +1026,23 @@ export class AssistantTasksService {
         readAt: null,
       }, completedAt)!
 
+      releaseSlot()
       await this.emitOrDeferResultNotice(failedView, completedAt - startedAt)
     } finally {
-      clearTimeout(timer)
-      if (this.activeRuns.get(initial.id) === runEntry) {
-        this.activeRuns.delete(initial.id)
-      }
-      queueMicrotask(() => {
-        void this.pumpQueue()
-      })
+      releaseSlot()
     }
   }
 
   private reportOutcome(task: AssistantTaskView) {
-    if (!this.options.onDispatchOutcome) return
-    try {
+    const report = this.options.onDispatchOutcome
+    if (!report) return
+    this.runSideEffect(() => {
       const key = this.store.idempotencyKey(task.id)
-      if (key) this.options.onDispatchOutcome(key, {
+      if (key) return report(key, {
         status: task.status === 'done' ? 'completed' : 'failed',
         detail: task.errorFriendly ?? (task.status === 'cancelled' ? '已取消' : task.summary),
       })
-    } catch (error) { this.options.onError?.(error) }
+    })
   }
 
   private async emitOrDeferResultNotice(task: AssistantTaskView, elapsedMs: number): Promise<void> {
@@ -1071,14 +1087,16 @@ export class AssistantTasksService {
       try {
         await this.options.appendSourceNotice(task.sourceSessionId, payload)
       } catch (error) {
-        this.options.onError?.(error)
+        this.reportError(error)
       }
     }
-    if (this.options.onResultNoticeDelivered !== undefined) {
+    if (!this.stopped && this.options.onResultNoticeDelivered !== undefined) {
       try {
+        // 写入会话可能跨越一次重试，不能再推送已被替换的旧结果。
+        if (this.store.getTask(task.id)?.attempt !== task.attempt) return
         await this.options.onResultNoticeDelivered(task, payload)
       } catch (error) {
-        this.options.onError?.(error)
+        this.reportError(error)
       }
     }
   }
@@ -1220,13 +1238,11 @@ export class AssistantTasksService {
   }
 
   /**
-   * 晓灵步骤 2（T2 队尾注入）：仅当此刻真有运行中 / 排队中的后台任务时，输出 2～4 行极简概括态快照，
-   * 贴到最新一条用户消息末尾（静态系统提示词不动以吃满 KV-Cache）；无活跃任务返回空串。
+   * 仅在最新用户消息末尾附当前会话的排队、运行和待审批任务，最多十条。
+   * 无活跃任务时不添加内容，静态系统提示保持不变。
    */
   buildActiveTasksTailSnapshot(sessionId: string): string {
-    const active = this.listBySession(sessionId, 10).filter(
-      (item) => item.status === 'queued' || item.status === 'running' || item.status === 'waiting_approval',
-    )
+    const active = this.store.listActiveTasksBySession(sessionId, 10)
     if (active.length === 0) return ''
     const lines = active.map((item) => `- [${item.id}] ${item.title}（${item.coarsePhase}）`)
     return [

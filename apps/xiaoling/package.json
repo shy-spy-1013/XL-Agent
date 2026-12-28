@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@personal/runtime-core": "workspace:0.1.0",
+    "@personal/web-auth": "workspace:*",
     "@personal/guardrails": "workspace:0.1.0",
     "@personal/assistant-calendar": "workspace:0.1.0",
     "@personal/assistant-skills": "workspace:0.1.0",

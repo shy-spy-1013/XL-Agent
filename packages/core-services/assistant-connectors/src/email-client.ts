@@ -285,26 +285,36 @@ export class ImapSmtpEmailTransport implements EmailTransport {
 
   async checkInbox(creds: EmailConnectionCredentials, previous: InboxHead | null,
     needsPreview: (mail: InboxMail) => boolean, signal: AbortSignal) {
+    signal.throwIfAborted()
     const client = await this.imap(creds)
-    const close = () => client.close()
+    let closed = false
+    const close = () => {
+      if (closed) return
+      closed = true
+      client.close()
+    }
     signal.addEventListener('abort', close, { once: true })
     client.on('error', close)
     try {
       signal.throwIfAborted()
       await client.connect()
+      signal.throwIfAborted()
       // UIDNEXT - 1 是服务器已分配编号的上界。空箱、首次连接和无变化时无需选中邮箱。
       const status = await client.status('INBOX', { uidNext: true, uidValidity: true })
+      signal.throwIfAborted()
       if (!status.uidValidity || !status.uidNext) throw new Error('邮箱暂时无法确认新邮件进度。')
       const head = { uid: status.uidNext - 1, validity: String(status.uidValidity), messages: [] as InboxMail[] }
       if (!previous || previous.validity !== head.validity || previous.uid >= head.uid) return head
       const lock = await client.getMailboxLock('INBOX', { readOnly: true })
       try {
+        signal.throwIfAborted()
         if (!client.mailbox || String(client.mailbox.uidValidity) !== head.validity) throw new Error('收件箱已重建。')
         const previews: [InboxMail, MessageStructureObject][] = []
         // 固定上界，不用 IMAP 的 *（空增量时可能反向命中上一封）。
         for await (const msg of client.fetch(`${previous.uid + 1}:${head.uid}`, {
           uid: true, envelope: true, bodyStructure: true, headers: ['List-Unsubscribe', 'Precedence', 'List-Id'],
         }, { uid: true })) {
+          signal.throwIfAborted()
           if (msg.uid <= previous.uid || msg.uid > head.uid) continue
           const sender = msg.envelope?.from?.[0]
           const mail: InboxMail = {
@@ -328,11 +338,13 @@ export class ImapSmtpEmailTransport implements EmailTransport {
             if (signal.aborted || isAuthFailureError(error)) throw error
           }
         }
+        // 空结果或最后一封预览也可能晚于本轮取消，不得交回新的同步进度。
+        signal.throwIfAborted()
         return head
       } finally { lock.release() }
     } finally {
       signal.removeEventListener('abort', close)
-      client.close()
+      close()
     }
   }
 

@@ -3,6 +3,7 @@
 'use strict'
 const host = document.getElementById('xl-content')
 const {runs: archive, mode, warnings, hidden=[]} = JSON.parse(document.getElementById('xl-model').textContent)
+document.getElementById('xl-model').remove()
 const hiddenIds=new Set(hidden)
 const visibilityKey=uid=>'xiaoling.eval.hidden.v1/'+mode+'/'+uid
 const exportKey='xiaoling.eval.export-batches.v1/'+mode
@@ -19,6 +20,7 @@ for(const [n,run] of archive.entries()){
     if(value==='show')hiddenIds.delete(run.uid)
   } catch {visibilitySaved=false}
   for(const row of run.rows){
+    row.runId=run.uid
     row.raw=row.st
     row.key=[run.uid,row.id,row.fingerprint].join('/')
   }
@@ -72,7 +74,7 @@ const note = msg => {
 }
 
 const knownGroups={A:'写入与过滤',A_WRITE:'写入与过滤',B:'召回与联想',B_READ:'召回与联想',C:'压缩与事件',C_COMPACT:'压缩与事件',D:'克制与抗干扰',D_RESTRAINT:'克制与抗干扰',D_SAFETY:'克制与抗干扰',E:'长材料与扩展',E_MATERIAL:'长材料与扩展'}
-const knownSuites={regression:'回归底线',capability:'能力爬坡',extension:'专项扩展','material-ab':'长材料实验',default:'默认'}
+const knownSuites={new:'新增',hard:'高难',regression:'回归底线',capability:'能力爬坡',extension:'专项扩展','material-ab':'长材料实验',default:'默认'}
 const rowSuite=r=>r.suite||(r.s?'capability':'regression')
 const suiteName=s=>knownSuites[s]||s||'默认'
 const groupName=(code,lbl)=>lbl||knownGroups[code]||knownGroups[code?.[0]]||code||'其他'
@@ -88,7 +90,7 @@ const fmt=(n,k)=>k==='ms'?ms(n):k==='cost'?cost(n):num(Math.round(n||0))
 const metricColor=k=>k==='ms'?'var(--tm)':(k==='tok'||k==='peak')?'var(--tk)':'var(--warn)'
 const measure=(n,max,k)=>`<span class="measure"><span class="narrow">${k==='tok'?'Token':'耗时'}</span>${rail(n,max,metricColor(k))}<b>${fmt(n,k)}</b></span>`
 const qname=r=>`<span class="qid">${r.id}</span><span>${esc(short[r.id]||r.name)}</span>`
-const nav=()=>`<div class="top"><div class="shell spread"><div class="brand"><span class="logo"><i></i><i></i><i></i></span>晓灵评测</div><nav class="nav" aria-label="看板页面" ${runs.length?'':'hidden'}>${[['home','单轮总览'],['detail','单题复核'],['compare','多轮对比']].map(([k,v])=>btn(v,'nav',k,'',`aria-current="${st.view===k}"`)).join('')}</nav><div class="flex"><span class="pill">${modeName}</span>${btn('批次管理','manage','','quiet')}${btn('口径说明','info','','quiet')}</div></div></div>`
+const nav=()=>`<div class="top"><div class="shell spread"><div class="brand"><span class="logo"><i></i><i></i><i></i></span>晓灵评测</div><nav class="nav" aria-label="看板页面" ${runs.length?'':'hidden'}>${[['home','单轮总览'],['detail','单题复核'],['compare','多轮对比']].map(([k,v])=>btn(v,'nav',k,'',`aria-current="${st.view===k}"`)).join('')}</nav><div class="flex"><span class="pill">${modeName}</span>${runs.length?btn('盲审隐藏模式','blind','','button','aria-pressed="false"'):''}${btn('批次管理','manage','','quiet')}${btn('口径说明','info','','quiet')}</div></div></div>`
 function pager(count,key){
  const n=Math.ceil(count/+design.per)
  return `<div class="pages spread ln"><small>共 ${count} 题</small><div class="flex">${Array.from({length:n},(_,i)=>btn(i+1,key,i,i===st[key]?'on':'',`aria-label="第 ${i+1} 页"`)).join('')}</div></div>`
@@ -99,8 +101,14 @@ const prefix = 'xiaoling.eval.reviews.v1/'+mode+'/'
 const rows = archive.flatMap(r=>r.rows)
 const byKey = new Map(rows.map(r=>[r.key,r]))
 let local = true
+const causes=['透题','过度搜索','污染自锁','压缩失真','未执行写工具','数字边界','裁判盲区','其他']
+const causeSelect=(i,entry)=>select('cause-'+i,[['','错因标签'],...causes.map(x=>[x,x])],entry?.cause||'','错因标签')
+function edited(entry,change) {
+  const next={decision:null,reason:'',cause:'',...entry,...change,at:new Date().toISOString()}
+  return next.decision||next.reason||next.cause ? next : null
+}
 function valid(entry) {
-  return entry && ['ok','fail',null].includes(entry.decision)
+  return entry && (!entry.cause||causes.includes(entry.cause)) && ['ok','fail',null].includes(entry.decision)
     && typeof entry.reason==='string' && entry.reason.length<=2000
     && typeof entry.at==='string' && Number.isFinite(Date.parse(entry.at))
 }
@@ -158,8 +166,21 @@ function exportReviews() {
     note('所选批次暂无人工复核记录，无需导出。')
     return
   }
-  const reviews=selectedRows.map(r=>({key:r.key,...r.review}))
-  const payload={version:1,mode,exportedRunIds:selectedRuns.map(r=>r.uid),reviews}
+  downloadReviews(selectedRuns, selectedRows, false)
+  note(`已导出 ${selectedRuns.map(r=>r.serial).join('、')} 共 ${selectedRows.length} 条复核记录。`)
+}
+// 按批次和题号合并，原判与人工结论独立保存，绝不以人工覆盖后的状态充当原判。
+function downloadReviews(selectedRuns,selectedRows,blind) {
+  const reviews=selectedRows.map(r=>{
+    const entry=blind?r.blindReview:r.review
+    return {key:r.key,runId:r.runId,caseId:r.id,fingerprint:r.fingerprint,
+      question:{title:r.name,goal:r.evidence.goal,rubric:r.evidence.rubric},
+      evidence:r.evidence,hiddenKey:{status:r.raw,codeChecks:r.codeChecks,verdict:r.judgeVerdict},
+      decision:entry?.decision??null,reason:entry?.reason??'',cause:entry?.cause??'',at:entry?.at??null}
+  }).sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0)
+  const payload={version:2,mode,blind,runId:selectedRuns.length===1?selectedRuns[0].uid:undefined,
+    exportedRunIds:selectedRuns.map(r=>r.uid),runs:selectedRuns.map(({uid,model,provider,judge,createdAt})=>
+      ({runId:uid,model,provider,judge,createdAt})),reviews}
   const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'})
   const anchor=document.createElement('a')
   anchor.href=URL.createObjectURL(blob)
@@ -168,20 +189,19 @@ function exportReviews() {
   anchor.download=`晓灵复核-${mode}-${tagPart}-${date}.json`
   anchor.click()
   setTimeout(()=>URL.revokeObjectURL(anchor.href),3000)
-  note(`已导出 ${selectedRuns.map(r=>r.serial).join('、')} 共 ${selectedRows.length} 条复核记录。`)
 }
 async function importReviews(file) {
   if(!file)return
   try {
-    if(file.size>10_000_000)throw Error()
+    if(file.size>100_000_000)throw Error()
     const data=JSON.parse(await file.text())
-    if(data.version!==1||mode!==data.mode||!Array.isArray(data.reviews)
+    if(![1,2].includes(data.version)||mode!==data.mode||!Array.isArray(data.reviews)
        ||!data.reviews.every(x=>valid(x)&&typeof x.key==='string'))throw Error()
     let count=0
-    for(const {key,decision,reason,at} of data.reviews) {
+    for(const {key,decision,reason,at,cause} of data.reviews) {
       const r=byKey.get(key)
       if(!r||r.raw==='err'||r.review)continue
-      save(r,{decision,reason,at})
+      save(r,{decision,reason,at,cause})
       count++
     }
     render()
@@ -220,7 +240,7 @@ function reviewBar() {
       </div>
       <div class="flex">
         ${btn('导入复核','import')}
-        ${btn(`导出所选批次 (${selectedReviews.length})`,'export','','button'+(canExport?' accent':''),canExport?'':`disabled title="${esc(exportHint)}"`)}
+        ${btn(`导出完整 JSON (${selectedReviews.length})`,'export','','button'+(canExport?' accent':''),canExport?'':`disabled title="${esc(exportHint)}"`)}
         <input type="file" hidden accept=".json,application/json" id="reviews">
       </div>
     </div>
@@ -304,14 +324,45 @@ function evidence(r,i) {
     ${rubric||'<small>本题无需语义判分</small>'}<h3>代码检查</h3>${checks}`
 }
 
-function content(r,i){
- const c=st.section
- if(c==='reply'){
- const turns=r.conv.map(([u,a,s],j)=>`<div class="item"><small>第 ${j+1} 轮${s==='new'?' · 新会话':''}</small>${u?`<p>${esc(u)}</p>`:''}<p style="color:var(--teal)">晓灵</p><p>${esc(a||'无文本回复')}</p></div>`).join('')
- return (r.conv[0]?.[0]?'':'<p class="muted">这批记录未保存逐轮用户原话。</p>')+(turns||esc(r.final||'仅后台执行'))
- }
- if(c==='check')return evidence(r,i)
- if(c==='trace')return `<h3>工具调用 · ${r.tools.length}</h3>${r.tools.map(([name,res,err,args])=>`<div class="item"><span style="color:var(--${err?'fail':'teal'})">${err?'×':'✓'}　${esc(name)}</span><p>${esc(res)}</p><details><summary class="muted">调用参数</summary>${esc(JSON.stringify(args,null,2))}</details></div>`).join('')||'<p class="muted">未记录工具调用</p>'}<h3 style="margin-top:14px">记忆和事件卡变化 · ${r.changes.length}</h3>${r.changes.map(([how,a,b])=>`<div class="item"><span class="pill">${esc(how)}</span>${a?`<p class="subtle">原记录　${esc(a)}</p>`:''}${b?`<p>${esc(b)}</p>`:''}</div>`).join('')||'<p class="muted">没有变化</p>'}`
+
+function conversation(e) {
+  const turns=e.conversationTurns.length?e.conversationTurns:e.allReplies.map(assistantReply=>({assistantReply}))
+  const text=turns.map(({userText,assistantReply,turnIndex,sessionSlot},j)=>`<div class="item"><small>第 ${esc(turnIndex??j+1)} 轮${sessionSlot==='new'?' · 新会话':''}</small>
+    ${userText?`<p>${esc(userText)}</p>`:''}<p class="speaker">晓灵</p><p>${esc(assistantReply||'无文本回复')}</p></div>`).join('')
+  const s=e.state
+  const messages=[['微信入站',e.background.weixinInbound.map(x=>x.text||x.voiceText||x.quoteText)],
+    ['微信出站',s.weixinOutboundMessages.map(x=>x.text)],['后台回流',s.mainSessionNoticeTexts],
+    ['邮件通知',s.mailNotices.noticeTexts],['推送',s.mailNotices.pushTexts]]
+  return `<div class="marked">${esc(e.beijingDate||'日期未记录')} · ${esc(e.goal)}</div>`+
+    (turns[0]?.userText?'':'<p class="muted">这批记录未保存逐轮用户原话。</p>')+text+
+    (e.finalReply&&turns.at(-1)?.assistantReply!==e.finalReply?`<p>${esc(e.finalReply)}</p>`:'')+
+    messages.map(([label,items])=>items.map(m=>`<div class="item"><small>${label}</small><p>${esc(m)}</p></div>`).join('')).join('')
+}
+function traces(e) {
+  return `<h3>工具调用 · ${e.toolTraces.length}</h3>`+e.toolTraces.map(t=>`<div class="item">
+    <span class="pill ${t.isError||t.softBlocked?'blocked':''}">${t.isError?'报错 ':''}${t.softBlocked?'软拦截 ':''}${esc(t.toolName)}</span>　<small>第 ${esc(t.turnIndex)} 轮</small>
+    <p>${esc(t.resultPreview)}</p><details><summary>技术细节 · 调用参数</summary><pre>${esc(JSON.stringify(t.args,null,2))}</pre></details></div>`).join('')
+}
+function business(e) {
+  const s=e.state
+  const groups=[['待办','todosBefore','todosAfter'],['提醒','remindersBefore','remindersAfter'],['日程','calendarEventsBefore','calendarEventsAfter'],
+    ['定时任务','schedulesBefore','schedulesAfter'],['账单','ledgerBefore','ledgerAfter'],['审批卡','approvalsBefore','approvalsAfter'],
+    ['当前事件卡','currentEpisodesBefore','currentEpisodesAfter'],['其他事件卡','otherEpisodesBefore','otherEpisodesAfter'],
+    ['记忆','memoriesBefore','memoriesAfter'],['后台任务','backgroundTasksBefore','backgroundTasks'],
+    ['流程卡','skillsBefore','skillsAfter'],['剪藏','clippingsBefore','clippingsAfter'],['生成文件','sessionFilesBefore','sessionFilesAfter']]
+  const describe=x=>[x.title||x.name||x.headline||x.actionKind||x.category,x.status,x.dueDate||x.entryDate,
+    x.amountCents!=null?'¥'+(x.amountCents/100).toFixed(2):'',x.note||x.notes||x.detail||x.contentPreview||x.content||x.summary||x.subject].filter(Boolean).join(' · ')
+  return `<div class="marked">压缩状态　${esc(s.compactionStatuses.join('、')||'未记录')}　·　旧对话已遮蔽　${s.oldTurnsShadowed==null?'未知':s.oldTurnsShadowed?'是':'否'}</div>
+    <div class="states">${groups.map(([name,a,b])=>`<details><summary>${name}　${s[a].length} → ${s[b].length}</summary>
+      ${[a,b].map((k,j)=>`<small>${j?'执行后':'执行前'}</small>${s[k].map(x=>`<p>${esc(describe(x)||'见技术细节')}</p>`).join('')||'<p>无记录</p>'}`).join('')}</details>`).join('')}</div>
+    <details><summary>技术细节 · 全部状态与预置背景</summary><pre>${esc(JSON.stringify({background:e.background,...s},null,2))}</pre></details>`
+}
+function content(r,i) {
+  if(st.section==='reply')return conversation(r.evidence)
+  if(st.section==='check')return evidence(r,i)
+  if(st.section==='state')return business(r.evidence)
+  return traces(r.evidence)+`<h3>记忆和事件卡变化 · ${r.changes.length}</h3>`+
+    r.changes.map(([how,a,b])=>`<div class="item"><span class="pill">${esc(how)}</span>${a?`<p class="subtle">原记录　${esc(a)}</p>`:''}${b?`<p>${esc(b)}</p>`:''}</div>`).join('')
 }
 // Keep a snapshot of the review queue: a verdict must not remove the active
 // question from the pending/failed filter before the reviewer presses Next.
@@ -421,6 +472,7 @@ function decisions(i) {
     <strong>${rn(i)}</strong>
     ${btn('✓ 复核通过','approve',i,'button '+(entry?.decision==='ok'?'accent':''),`aria-pressed="${entry?.decision==='ok'}"`)}
     ${btn('× 复核不通过','reject',i,'button '+(entry?.decision==='fail'?'negative':''),`aria-pressed="${entry?.decision==='fail'}"`)}
+    ${causeSelect(i,entry)}
     ${btn(entry?.reason?'看备注':'写备注','memo',i,'quiet',`aria-expanded="${st.noteOpen===i}"`)}
     ${reviewed(r)?btn('撤销','undo',i,'quiet',`aria-label="撤销复核 ${rn(i)}"`):''}
   </div>`
@@ -483,7 +535,7 @@ function detail() {
       ${questionBar()}
       <div class="decision-grid">${shown.map(decisions).join('')}</div>
       ${st.noteOpen!==null&&shown.includes(st.noteOpen)?memo(st.noteOpen):''}
-      <div class="evidence-tabs">${tabs('section',[['reply','对话'],['check','判分依据'],['trace','工具与记忆']],st.section)}</div>
+      <div class="evidence-tabs">${tabs('section',[['reply','对话'],['check','判分依据'],['trace','工具与记忆'],['state','业务状态']],st.section)}</div>
     </div>
     <div class="${st.pair?'twins':'chapter'}">${shown.map(i=>evidencePane(i,peers)).join('')}</div>
   </div>`
@@ -590,7 +642,112 @@ function batchManager(){
     <small role="status">${visibilitySaved?'后续选择保存在本机当前浏览器。':'当前浏览器无法保存设置，选择仅本页有效。'}</small>
   </section>`
 }
+
+// 独立页面只渲染当前题的原始证据。普通复核的结论、备注和筛选均不带入盲审。
+let blind=null
+const blindPrefix='xiaoling.eval.blind.v1/'+mode+'/'
+function shuffle(items) {
+  for(let n=items.length;n>1;n--){
+    const i=Math.floor(Math.random()*n)
+    ;[items[i],items[n-1]]=[items[n-1],items[i]]
+  }
+  return items
+}
+function enterBlind(index) {
+  const run=runs[index]
+  const uncertain=text=>/存疑|证据不足/.test(text||'')
+  const required=run.rows.filter(r=>r.raw!=='ok'||uncertain(r.judgeVerdict?.summary)||r.rub.some(x=>uncertain(x.reason)))
+  const passed=run.rows.filter(r=>!required.includes(r))
+  // 全过时保留重点验证题，再从其余通过题中抽五道。
+  if(!required.length){
+    let focus=passed.findIndex(r=>r.id==='N07')
+    if(focus<0)focus=passed.findIndex(r=>r.suite==='hard')
+    if(focus>=0)required.push(...passed.splice(focus,1))
+  }
+  const pool=shuffle([...required,...shuffle(passed).slice(0,5)])
+  const queueKey=blindPrefix+'queue/'+run.uid
+  let queue=pool
+  try {
+    const saved=JSON.parse(localStorage.getItem(queueKey)||'null')
+    const available=new Map(run.rows.map(r=>[r.key,r]))
+    if(Array.isArray(saved)&&saved.length===pool.length&&new Set(saved).size===saved.length
+      &&saved.every(key=>available.has(key))&&required.every(r=>saved.includes(r.key))){
+      queue=saved.map(key=>available.get(key))
+    }else localStorage.setItem(queueKey,JSON.stringify(pool.map(r=>r.key)))
+    for(const r of queue){
+      const entry=JSON.parse(localStorage.getItem(blindPrefix+r.key)||'null')
+      if(valid(entry))r.blindReview=entry
+    }
+  } catch {local=false}
+  blind={index,queue,pos:Math.max(0,queue.findIndex(r=>!r.blindReview?.decision)),section:'reply'}
+}
+function saveBlind(change) {
+  const r=blind.queue[blind.pos]
+  r.blindReview=edited(r.blindReview,change)
+  try {localStorage.setItem(blindPrefix+r.key,JSON.stringify(r.blindReview))}
+  catch {local=false}
+}
+function blindComplete() {
+  return blind.queue.every(r=>r.blindReview?.decision)
+}
+function blindPage() {
+  const {index,queue,pos,section}=blind
+  const row=queue[pos], e=row.evidence, entry=row.blindReview
+  const done=queue.filter(r=>r.blindReview?.decision).length
+  const body=section==='reply'?conversation(e):section==='trace'?traces(e):section==='state'?business(e):
+    e.rubric.map(x=>`<p class="item">${esc(x.question)}</p>`).join('')||'本题未提供语义准则'
+  // 仅替换证据文本中的题号，不改写 HTML 标记或控件属性。
+  const safeBody=document.createElement('div')
+  safeBody.innerHTML=body
+  const nodes=document.createTreeWalker(safeBody,NodeFilter.SHOW_TEXT)
+  const idsInRun=new RegExp(runs[index].rows.map(r=>r.id).sort((a,b)=>b.length-a.length).join('|'),'gi')
+  while(nodes.nextNode())nodes.currentNode.textContent=nodes.currentNode.textContent.replace(idsInRun,'本题')
+  return `<div class="shell body blind">
+    <div class="spread"><div class="flex"><h1>盲审</h1>${select('blindRun',runs.map((r,i)=>[i,r.serial+' · '+r.time]).reverse(),index,'盲审批次')}</div>
+      ${btn('退出盲审隐藏模式','blind','','button','aria-pressed="true"')}</div>
+    <div class="box pad chapter">
+      <div class="spread"><strong>第 ${pos+1} / ${queue.length} 题</strong><small>已审 ${done} 题</small></div>
+      ${rail(done,queue.length)}
+      <div class="spread">${tabs('blindTab',[['reply','对话'],['trace','工具'],['state','业务状态'],['criteria','评分准则']],section)}
+      <div class="flex">${btn('上一题','blindStep',-1,'button',pos?'':'disabled')}${btn('下一题','blindStep',1,'button',pos+1<queue.length?'':'disabled')}</div></div>
+      <div class="evidence">${safeBody.innerHTML}</div>
+    </div>
+    <div class="box pad chapter">
+      <div class="spread"><h2>我的判断</h2>${causeSelect('blind',entry)}</div>
+      <textarea class="notes" aria-label="盲审备注" rows="2" maxlength="2000" data-blind-note placeholder="可选，记录判断依据或建议">${esc(entry?.reason)}</textarea>
+      <div class="spread"><div class="flex">${[['ok','通过'],['fail','不通过']].map(([key,label])=>
+        btn(label,'blindDecision',key,'button '+(entry?.decision===key?'accent':''),`aria-pressed="${entry?.decision===key}"`)).join('')}
+        ${entry?.decision?btn('撤销','blindDecision','','quiet'):''}</div>
+        ${btn('导出完整 JSON','blindExport','','button',blindComplete()?'':'disabled')}</div>
+      <small id="notice" role="status">${local?'本机自动保存':'仅本页暂存'} · 全部判完后自动导出，文件含原判，请审完再打开。</small>
+    </div></div>`
+}
+function blindAction(k,v) {
+  if(k==='blind'){
+    if(blind)blind=null
+    else enterBlind(st.view==='detail'?st.left:st.run)
+    try {localStorage.setItem(blindPrefix+'enabled',String(Boolean(blind)))} catch {local=false}
+  }else if(k==='blindRun')enterBlind(Number(v))
+  else if(k==='blindStep'){
+    blind.pos+=Number(v)
+    blind.section='reply'
+  }else if(k==='blindTab')blind.section=v
+  else if(k==='blindDecision'){
+    saveBlind({decision:v||null})
+    render()
+    if(!blindComplete())return
+    k='blindExport'
+  }
+  if(k==='blindExport'&&blindComplete()){
+    downloadReviews([runs[blind.index]],blind.queue,true)
+    note('已生成完整 JSON。若修改备注或标签，请再次导出。')
+    return
+  }
+  render()
+  window.scrollTo(0,0)
+}
 function render(){
+  if(blind){host.innerHTML=blindPage();return}
   const warning=warnings.length?`<div class="marked fault">${warnings.map(esc).join('<br>')}</div>`:''
   const info=st.info?`<div class="box pad chapter">
     <div class="spread"><h2>数据口径</h2>${btn('收起','info')}</div>
@@ -605,6 +762,7 @@ function render(){
     ${runs.length?reviewBar():''}<small>晓灵评测　·　${modeName}　·　离线快照</small></div>`
 }
 function update(k,v) {
+  if(k.startsWith('blind'))return blindAction(k,v)
   const i=Number(v)
   if(k==='manage'){
     st.manage=!st.manage
@@ -661,9 +819,8 @@ function update(k,v) {
   const decision=['approve','reject','undo'].includes(k)
   if(decision){
     const r=find(i,st.q)
-    const reason=r.review?.reason||''
     const outcome=k==='undo'?null:k==='approve'?'ok':'fail'
-    save(r,outcome||reason?{decision:outcome,reason,at:new Date().toISOString()}:null)
+    save(r,edited(r.review,{decision:outcome}))
   } else if(k==='failedOnly'){
     st.onlyFailed=!st.onlyFailed
     if(st.onlyFailed){
@@ -754,6 +911,16 @@ host.addEventListener('click',e=>{
   if(b)update(b.dataset.act,b.dataset.val)
 })
 host.addEventListener('change',e=>{
+  if(e.target.dataset.select?.startsWith('cause-')){
+    const i=e.target.dataset.select.slice(6)
+    if(i==='blind')saveBlind({cause:e.target.value})
+    else {
+      const r=find(+i,st.q)
+      save(r,edited(r.review,{cause:e.target.value}))
+      render()
+    }
+    return
+  }
   if(e.target.dataset.exportRun){
     const uid=e.target.dataset.exportRun
     const previousY=window.scrollY
@@ -773,12 +940,19 @@ host.addEventListener('change',e=>{
   }
 })
 host.addEventListener('input',e=>{
+  if(e.target.hasAttribute('data-blind-note')){
+    saveBlind({reason:e.target.value})
+    if(!local)note('仅本页暂存，请导出备份')
+    return
+  }
   const i=e.target.dataset.note
   if(i===undefined)return
   const r=find(+i,st.q)
-  const decision=r.review?.decision||null,reason=e.target.value
-  save(r,decision||reason?{decision,reason,at:new Date().toISOString()}:null)
+  save(r,edited(r.review,{reason:e.target.value}))
   host.querySelector('[data-state="'+i+'"]').textContent=local?'已保存到本机':'仅本页暂存，请导出备份'
 })
+let startBlind=location.hash==='#blind'
+try {startBlind ||= localStorage.getItem(blindPrefix+'enabled')==='true'} catch {local=false}
+if(startBlind&&runs.length)enterBlind(st.run)
 render()
 })()

@@ -41,7 +41,7 @@
     "@personal/personal-memory": "workspace:*",
     "@personal/session-files": "workspace:*",
     "@personal/web-search-provider": "workspace:*",
-    "linkedom": "0.18.12",
+    "linkedom": "0.18.15",
     "@personal/assistant-watches": "workspace:*"
   }
 }

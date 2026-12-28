@@ -11,6 +11,7 @@ try {
     'expected-tier': { type: 'string' }, 'expected-count': { type: 'string' }, 'expected-revision': { type: 'string' },
     'require-zero-errors': { type: 'boolean' }, 'require-code-pass': { type: 'boolean' },
     'require-judge-complete': { type: 'boolean' }, 'require-manual-review': { type: 'boolean' },
+    'require-judge-pass': { type: 'boolean' }, 'expected-digest': { type: 'string' }, 'allow-rerun': { type: 'boolean' },
   } })
   if (!args.summary || !['summary.json', 'latest-summary.json'].includes(basename(args.summary))) throw new Error()
   const result = validateEvalSummary(JSON.parse(readFileSync(args.summary, 'utf8')), {
@@ -19,6 +20,7 @@ try {
     expectedRevision: args['expected-revision'], requireZeroErrors: args['require-zero-errors'],
     requireCodePass: args['require-code-pass'], requireJudgeComplete: args['require-judge-complete'],
     requireManualReview: args['require-manual-review'],
+    requireJudgePass: args['require-judge-pass'], expectedDigest: args['expected-digest'], allowRerun: args['allow-rerun'],
   })
   if (!result.ok) {
     console.error(result.errors.join('、'))

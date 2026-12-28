@@ -4287,8 +4287,10 @@ export function listAgentDecisionRecords(
   }
   const where = clauses.length === 0 ? '' : ` WHERE ${clauses.join(' AND ')}`
   const direction = filter.order === 'desc' ? 'DESC' : 'ASC'
+  // Decision IDs are random. For equal timestamps use insertion order in this
+  // table, before LIMIT, in both directions. Never use rowid as a public ID.
   const rows = store.db
-    .prepare(`SELECT * FROM agent_decisions${where} ORDER BY created_at ${direction}, decision_id ${direction} LIMIT ?`)
+    .prepare(`SELECT * FROM agent_decisions${where} ORDER BY created_at ${direction}, rowid ${direction} LIMIT ?`)
     .all(...values, limit) as Array<Record<string, unknown>>
   return rows.map(agentDecisionFromRow)
 }
@@ -4543,10 +4545,11 @@ export function getScheduleOccurrenceRecord(
   return row === undefined ? undefined : scheduleOccurrenceFromRow(row)
 }
 
-/** 某任务的 occurrence 历史，按 (scheduled_for, occurrence_key) 稳定排序（最早在前）。 */
+/** 历史页按游标将空日期排在前面。执行扫描沿用先处理有到期日记录的次序。 */
 export function listScheduleOccurrenceRecords(
   store: EngineStore,
   filter: { taskId?: string; status?: string; limit?: number } = {},
+  order: 'execution' | 'history' = 'execution',
 ): ScheduleOccurrenceRecord[] {
   const limit = filter.limit ?? 200
   const where: string[] = []
@@ -4560,11 +4563,12 @@ export function listScheduleOccurrenceRecords(
     values.push(filter.status)
   }
   const clause = where.length === 0 ? '' : `WHERE ${where.join(' AND ')}`
+  // 先按选定的次序取数再限量，否则位于窗口边界的试运行会在分页前被裁掉。
+  const sort = order === 'history'
+    ? 'scheduled_for ASC NULLS FIRST, occurrence_key'
+    : 'scheduled_for IS NULL, scheduled_for, occurrence_key'
   const rows = store.db
-    .prepare(
-      `SELECT * FROM schedule_occurrences ${clause}
-       ORDER BY scheduled_for IS NULL, scheduled_for, occurrence_key LIMIT ?`,
-    )
+    .prepare(`SELECT * FROM schedule_occurrences ${clause} ORDER BY ${sort} LIMIT ?`)
     .all(...values, limit) as Array<Record<string, unknown>>
   return rows.map(scheduleOccurrenceFromRow)
 }

@@ -360,6 +360,17 @@ export class AssistantTaskStore {
     return rows.map(toTaskView)
   }
 
+  // 先筛选活跃任务再限量，较新的完成记录不能挤掉仍在处理的任务。
+  listActiveTasksBySession(sessionId: string, limit: number): AssistantTaskView[] {
+    if (this.closed) return []
+    const rows = this.db.prepare(`
+      SELECT * FROM assistant_background_tasks
+      WHERE source_session_id = ? AND status IN ('queued', 'running', 'waiting_approval')
+      ORDER BY created_at DESC LIMIT ?
+    `).all(sessionId, limit) as unknown as RawTaskRow[]
+    return rows.map(toTaskView)
+  }
+
   nextQueuedTask(source?: AssistantTaskSource): AssistantTaskView | undefined {
     if (this.closed) return undefined
     const row = (source === undefined

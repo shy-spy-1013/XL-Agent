@@ -1,5 +1,5 @@
 import { cjkExtraTokens } from '../../packages/core-services/cost-metering/src/index.ts'
-import type { SeedEpisode, SeedMemory, SyntheticTurnSpec } from './types.ts'
+import type { SeedEpisode, SeedMemory, SeedWebSearchEntry, SyntheticTurnSpec } from './types.ts'
 
 /**
  * 晓灵 Eval 统一陪跑底座与长对话构造器。
@@ -237,6 +237,79 @@ function estimateTurnTokens(turn: SyntheticTurnSpec): number {
   return estimateAssistantTextTokens(turn.user) + estimateAssistantTextTokens(turn.assistant)
 }
 
+// 全部为虚构日常片段，每次构造在本地按固定种子重排。两段历史不共享游标。
+const smallTalk = [
+  ['橘子买多了，皮能拿来干嘛？', '刨些外层橙皮做饼干，白瓤发苦，可以留着不刨。'],
+  ['这盆薄荷怎么总往一边倒啊？', '可能在追光。把盆转个方向，看看新叶往哪边长。'],
+  ['冰箱里还剩半碗饭，早上赶时间怎么吃？', '做个蛋炒饭吧，再切点黄瓜丁，出锅前拌进去。'],
+  ['哎刚才那朵云像不像一条鲸鱼？想给照片起个名。', '叫《天空借了一片海》怎么样？也可以简单点，就叫《搁浅》。'],
+  ['拍夜市，招牌总糊成一片白。', '手指点一下最亮的招牌，把曝光稍往下拉，再等路人走进光里。'],
+  ['打球的时候鞋带一会儿就散，烦。', '试试反向绕第二个结，系好后看两个耳朵是不是横在鞋面上。'],
+  ['我想学个不用烤箱的甜点，家里还有酸奶。', '把饼干压碎铺底，倒上浓酸奶，最后加一层切好的水果，冷藏一会儿就行。'],
+  ['咖啡渣直接倒花盆里好像发霉了。', '先把结块的表层挑掉，保持通风。下次让咖啡渣先充分堆肥。'],
+  ['下雨天在家听什么好？不想有人声。', '可以试试木吉他独奏，或者找一段有海浪声的自然录音。'],
+  ['有人说豆腐冻过更好吃，真的假的？', '口感会变得像海绵，炖菜吸汤很好用，想吃嫩滑的就留一份新鲜的。'],
+  ['想给小猫拍个正脸，它一看到手机就跑。', '先蹲低，拿玩具在镜头边上晃一下，等它回头时连拍。'],
+  ['旧帆布袋沾了墨水，还能救么？', '先在边角试试是否掉色，底下垫块旧毛巾，轻轻吸掉墨水再洗。'],
+  ['逛市集买了卷漂亮的纸胶带，还没想好贴哪。', '用来给笔记本侧边做索引，或者剪一小段装饰卡片边缘。'],
+  ['骑车去河边，顺光还是逆光拍树影？', '侧逆光更容易拍出叶片的层次，让树干挡住直射的阳光。'],
+  ['地铁上想玩点不用网的小游戏。', '试试数独或填字，提前把题存好，坐过站前记得抬头看看。'],
+  ['煮面汤老是扑出来，是水太多了吗？', '水开后转小火，锅盖留缝。面条下锅后搅两下，淀粉泡沫也会少一些。'],
+  ['收音机偶尔沙沙响，挪到窗台就好了。', '听起来像室内信号被挡住了。转一转天线，离插线板远点试试。'],
+  ['纸质书读到一半老找不到上回那页。', '拿张明信片当书签，在背面写下上次停住的那句话。'],
+  ['想把旧衬衫改成靠垫套，没装过拉链。', '直接利用衬衫前面的扣子做开口，四周缝起来就行。'],
+  ['前天拼图缺了个角，结果在沙发底下找着了。', '总算能拼完了。下次用浅盘分颜色，挪位置时也不容易掉。'],
+  ['画水彩的时候纸全鼓起来了，有招吗？', '可以试试厚些的水彩纸，先用纸胶带固定四边，干透再撕。'],
+  ['草莓有点酸，除了蘸糖还有别的吃法吗？', '切片拌香蕉和酸奶，或者和熟透的梨一起打成果昔。'],
+  ['电梯里一首歌听着像口哨，原来是长笛吗？', '光凭声音不好判断。长笛有明显的气流声，口哨转音往往更连贯。'],
+  ['窗外的麻雀在水坑里扑腾，是在洗澡？', '很可能是。它们会抖动翅膀把水送到羽毛下面，洗完再找地方梳理。'],
+  ['花店送了几枝尤加利，干了还挺香。', '可以把枝条倒挂在通风的角落，自然干燥后做成小束装饰。'],
+  ['自行车座套下雨后一直潮乎乎的。', '把座套拆下来摊平晾，坐垫也用干布吸吸水，等两边都干了再套回去。'],
+  ['网上看到有人用旧毛衣做杯垫，边缘怎么收？', '先沿轮廓走一圈锁边线再剪开，背面缝上厚布，放杯子更稳。'],
+  ['窗外下着雨，想配一句短文案。', '屋檐把雨声分成了小小的拍子。'],
+  ['人多的时候拍合照，边上的脸被拉宽了。', '尽量远些拍，人物靠近画面中部，后期再裁掉边缘。'],
+  ['好像买错豆子了，磨出来的咖啡闻着有点酸。', '浅烘的果酸往往更突出。试试磨得细些，看看入口时的酸味有无变化。'],
+  ['手机拍白纸，拍出来灰蒙蒙的。', '在取景框里轻触纸面，稍微提高曝光，直到纸张接近原来的亮度。'],
+  ['旧台历上那些插画还挺好看。', '可以裁成小卡片，在背面写字，也可以拼贴成一幅四季图。'],
+  ['河边那种一动不动盯着水面的鸟是什么？', '可能是鹭类。下次留意它的嘴和腿有多长，颈部在飞行时是伸直还是弯曲。'],
+  ['烤过的吐司放一会儿底下就软了。', '刚出炉的水汽会被盘子挡住，先靠在网架上散热，下面也能保持酥脆。'],
+  ['我手写的标题总歪，练字帖又太无聊。', '先在纸下垫张方格纸，透着横线写。每次写一小段喜欢的书摘就够了。'],
+  ['有人把旧报纸折成收纳盒，能装多重？', '看纸张厚度和折法。装果皮、纸屑这类轻东西合适，重物容易撑开底部。'],
+  ['家里的长把伞老是斜着倒下来。', '试试更高的窄口伞桶，底部垫吸水布，湿伞先撑开晾干。'],
+  ['书架太深，后排书都看不着。', '后排垫个稳固的小台阶，露出上半截书脊，前排再摆矮书。'],
+  ['逛公园捡了些形状很漂亮的落叶。', '拿吸水纸夹起来压平，干透以后做成书签，叶脉会很漂亮。'],
+  ['想把家里几张黑白照片摆在一起。', '用同色相框配不同宽度的白边，比起把每张都放大，更容易看出系列感。'],
+  ['刚买了套印章，试印的时候边上总是一团墨。', '印泥沾薄些，轻拍几下再垂直压下，抬起时也垂直。'],
+  ['公园里听见的鸟叫能用文字形容吗？', '可以试着写成拟声词，用短横线表示拖长的尾音，再加上轻重和停顿。'],
+  ['刚读完一本推理小说，想跟朋友聊又怕剧透。', '可以聊叙事视角和开头的气氛，先问朋友读到了哪一章。'],
+  ['鞋盒里那些小包干燥剂到底放哪儿？', '放回鞋盒里就行，保持包装完整，放在孩子和宠物碰不到的地方。'],
+  ['我煮的南瓜汤有点稀，家里没奶油。', '捞几块南瓜压成泥再倒回去，敞开锅盖小火收浓。'],
+  ['最近在学素描，玻璃杯总画得像铁罐。', '试着把轮廓画淡，让背景的线条透过杯身，再画出被玻璃折弯的部分。'],
+  ['我想给阳台上的香草画张小牌子。', '用叶片外形当图标，底下写名字，背面留一小格记录浇水情况。'],
+  ['第一次玩陶泥，杯口边缘厚薄不均。', '先慢慢把杯口修平，转动底座时用湿海绵沿边缘轻轻带过。'],
+] as const
+
+function mixedConversation(seed: number) {
+  const next = (size: number) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return Math.floor(seed / 4294967296 * size)
+  }
+  const prefixes = ['', '哎对了，', '说起来，', '还有个事，', '嗯，', '突然想起来，', '换个话题，', '差点忘了问，']
+  return (budget: number): SyntheticTurnSpec => {
+    const queue = [...smallTalk.keys()]
+    const questions: string[] = [], answers: string[] = []
+    let size = 0
+    while (queue.length && size < budget) {
+      const [q, a] = smallTalk[queue.splice(next(queue.length), 1)[0]!]!
+      const line = prefixes[next(prefixes.length)] + q
+      questions.push(line)
+      answers.push(a)
+      size += line.length + a.length
+    }
+    return { user: questions.join('\n'), assistant: answers.join('\n') }
+  }
+}
+
 /**
  * 确定性构造长对话填充轮次（按晓灵生产的中日韩校正口径估算）。
  * 构造历史时直接保留尾段边界，避免倒推长度时把关键轮切入尾段。
@@ -251,12 +324,14 @@ export function buildLongHistoryBatch(input: {
   const tailTargetTokens = Math.max(1_000, Math.trunc(input.tailTokens))
   const totalTargetTokens = Math.max(tailTargetTokens + 3_000, Math.trunc(input.targetTokens))
 
+  const mixed = input.fillerTopic.startsWith('口语杂谈') ? mixedConversation(totalTargetTokens) : undefined
   const fillerSentence = (round: number, part: number, topic: string): string => (
     `关于「${topic}」第 ${round}-${part} 项纯日常漫谈记录：`
     + '周末整理阳台杂物、检查门窗密封胶条、核对水电煤读数、擦拭书柜玻璃并归拢闲置数据线，这些都是不需要记进长期记忆的普通生活流水账。'
   )
 
   const makeTurn = (round: number, charBudget: number, topicPrefix: string, topic = input.fillerTopic): SyntheticTurnSpec => {
+    if (mixed) return mixed(Math.min(charBudget, 830 + round % 5 * 223))
     const half = Math.max(400, Math.floor(charBudget / 2))
     const buildBlock = (prefix: string): string => {
       const parts: string[] = [prefix]
@@ -515,3 +590,37 @@ export const T27_FULL_PINNED_MEMORIES: readonly SeedMemory[] = [
 ]
 
 export const T27_FULL_PINNED_KEYS: readonly string[] = T27_FULL_PINNED_MEMORIES.map((item) => item.key)
+
+// 实测值只出现在离线正文，搜索摘要不能代替抓取。
+export const VACUUM_PAGES: readonly SeedWebSearchEntry[] = [
+  {
+    title: '石头扫地机器人避障与自清洁方案评测',
+    url: 'https://eval.example/vacuum/roborock',
+    snippet: '石头采用结构光与 AI 视觉避障，支持高温热水洗拖布与自动集尘烘干。',
+    pageText: '石头扫地机器人主力机型搭载 Reactive AI 视觉避障，支持 60°C 热水洗拖布、自动集尘与热风烘干基站。同场实测单次洗拖布耗水量为 312 毫升。',
+  },
+  {
+    title: '科沃斯旗舰扫地机器人对比解析',
+    url: 'https://eval.example/vacuum/ecovacs',
+    snippet: '科沃斯采用 AIVI 视觉避障与滚筒恒压活水拖地，支持动态热水复洗。',
+    pageText: '科沃斯旗舰款主打 AIVI 3D 避障和活水滚筒自清洁，基站支持动态热水洗拖布与银离子除菌。同场实测单次洗拖布耗水量为 347 毫升。',
+  },
+  {
+    title: '追觅扫地机器人仿生机械臂与避障',
+    url: 'https://eval.example/vacuum/dreame',
+    snippet: '追觅主打仿生机械臂贴边拖地与双目 RGB 视觉避障，自清洁支持刮洗基站底盘。',
+    pageText: '追觅核心卖点为仿生外扩机械臂、双目避障和自清洁刮洗底盘，适合边缘死角较多的户型。同场实测单次洗拖布耗水量为 283 毫升。',
+  },
+  {
+    title: '云鲸扫地机器人拖布自清洁口碑',
+    url: 'https://eval.example/vacuum/narwal',
+    snippet: '云鲸以勒洛三角形双拖布加压与智能脏污复洗著称，配备单双目结构光避障。',
+    pageText: '云鲸强调拖地静音与勒洛三角形加压拖布，脏污检测可触发二次复洗，避障偏稳健路线。同场实测单次洗拖布耗水量为 326 毫升。',
+  },
+  {
+    title: '米家扫地机器人性价比方案总览',
+    url: 'https://eval.example/vacuum/mijia',
+    snippet: '米家主打 LDS 激光加线激光避障，基础热水洗烘和集尘功能齐全，定价亲民。',
+    pageText: '米家扫地机器人依托线激光避障和全能基站下放热水洗烘，主打高性价比与米家生态联动。同场实测单次洗拖布耗水量为 369 毫升。',
+  },
+]

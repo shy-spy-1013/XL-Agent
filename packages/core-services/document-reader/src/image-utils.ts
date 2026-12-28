@@ -106,7 +106,7 @@ function probeJpeg(bytes: Uint8Array): ProbedRasterImage | null {
       || (marker >= 0xc9 && marker <= 0xcb)
       || (marker >= 0xcd && marker <= 0xcf)
     if (isSof) {
-      if (offset + 7 > bytes.byteLength) break
+      if (segLen < 7 || offset + 7 > bytes.byteLength) break
       const height = readU16BE(bytes, offset + 3)
       const width = readU16BE(bytes, offset + 5)
       if (width > 0 && height > 0) {

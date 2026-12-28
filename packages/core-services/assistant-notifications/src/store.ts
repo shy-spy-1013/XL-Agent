@@ -281,9 +281,8 @@ export class AssistantNotificationsStore {
     return this.getDevice(input.deviceId)!
   }
 
-  clearPushSubscription(deviceId: string, now = this.now()): NotificationDeviceView | undefined {
-    const existing = this.db.prepare('SELECT * FROM notification_devices WHERE device_id = ?').get(deviceId) as unknown as RawDeviceRow | undefined
-    if (existing === undefined) return undefined
+  clearPushSubscription(deviceId: string, now = this.now(), expected?: PushSubscriptionInput): NotificationDeviceView | undefined {
+    // 手动取消按设备处理。失效回执只允许清除发出请求时使用的那份订阅。
     this.db.prepare(`
       UPDATE notification_devices
       SET push_endpoint = NULL,
@@ -291,8 +290,8 @@ export class AssistantNotificationsStore {
           push_auth = NULL,
           push_enabled = 0,
           last_seen_at = ?
-      WHERE device_id = ?
-    `).run(now, deviceId)
+      WHERE device_id = ? AND (? = 0 OR (push_endpoint = ? AND push_p256dh = ? AND push_auth = ?))
+    `).run(now, deviceId, expected ? 1 : 0, expected?.endpoint ?? null, expected?.keys.p256dh ?? null, expected?.keys.auth ?? null)
     return this.getDevice(deviceId)
   }
 

@@ -80,7 +80,10 @@ export function createPersonalMemoryModelRunner(options: {
   const stream = options.stream
   if (stream === undefined) return undefined
   return async ({ system, user, maxTokens, timeoutMs, signal, sessionId }) => {
+    signal.throwIfAborted()
     const target = options.resolveTarget?.(sessionId) ?? { provider: options.provider, model: options.model }
+    // The target resolver is supplied by the host and can synchronously cancel the request.
+    signal.throwIfAborted()
     const controller = new AbortController()
     const abort = (): void => controller.abort()
     signal.addEventListener('abort', abort, { once: true })

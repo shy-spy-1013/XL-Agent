@@ -27,6 +27,12 @@ export function useVoiceInput(disabled: boolean, visible: boolean, session: stri
   const latest = useRef({ send, session })
   latest.current = { send, session }
 
+  function cancelRequest() {
+    const current = request.current
+    request.current = undefined
+    current?.abort()
+  }
+
   function interrupt() {
     const t = take.current
     if (!t || t.send) return
@@ -59,12 +65,12 @@ export function useVoiceInput(disabled: boolean, visible: boolean, session: stri
     return () => {
       document.removeEventListener('visibilitychange', cancel)
       stop(false)
-      request.current?.abort()
+      cancelRequest()
     }
   }, [])
   useEffect(() => {
     stop(false)
-    request.current?.abort()
+    cancelRequest()
     setPhase('idle')
     setDraft(undefined)
     setTranscript('')
@@ -79,7 +85,19 @@ export function useVoiceInput(disabled: boolean, visible: boolean, session: stri
     setPhase('processing')
     setProblem('')
     let text = known
-    const timer = window.setTimeout(() => ctrl.abort(), 65000)
+    // 可能切走后又切回同一会话，回执还要核对请求实例。
+    const isCurrent = () => request.current === ctrl && latest.current.session === session
+    function failed() {
+      setProblem(text ? '未确认送达，请先核对对话再重试。' : '未能识别，录音已保留。请检查「设置 → 语音与分享」，重试或改用打字。')
+      setPhase('failed')
+    }
+    const timer = window.setTimeout(() => {
+      if (!isCurrent()) return
+      cancelRequest()
+      failed()
+    }, 65000)
+    const clearDeadline = () => clearTimeout(timer)
+    ctrl.signal.addEventListener('abort', clearDeadline, { once: true })
     try {
       if (!text) {
         const res = await fetch('/api/assistant/transcribe', {
@@ -91,19 +109,19 @@ export function useVoiceInput(disabled: boolean, visible: boolean, session: stri
         if (typeof result.text !== 'string' || !result.text.trim()) throw new Error()
         text = result.text.trim()
       }
-      clearTimeout(timer)
-      if (ctrl.signal.aborted || latest.current.session !== session) return
+      clearDeadline()
+      if (!isCurrent()) return
       setTranscript(text)
       if (!await latest.current.send(text)) throw new Error()
+      if (!isCurrent()) return
       setDraft(undefined)
       setTranscript('')
       setPhase('idle')
     } catch {
-      if (latest.current.session !== session) return
-      setProblem(text ? '未确认送达，请先核对对话再重试。' : '未能识别，录音已保留。请检查「设置 → 语音与分享」，重试或改用打字。')
-      setPhase('failed')
+      if (isCurrent()) failed()
     } finally {
-      clearTimeout(timer)
+      clearDeadline()
+      ctrl.signal.removeEventListener('abort', clearDeadline)
       if (request.current === ctrl) request.current = undefined
     }
   }

@@ -2159,7 +2159,8 @@ export class TaskDomain {
 
   /** occurrence 历史读面（某任务 / 某状态，稳定排序）。 */
   listScheduleOccurrences(filter: { taskId?: string; status?: string; limit?: number } = {}): ScheduleOccurrenceRecord[] {
-    return listScheduleOccurrenceRecords(this.store, filter)
+    const history = filter.taskId !== undefined && filter.status === undefined
+    return listScheduleOccurrenceRecords(this.store, filter, history ? 'history' : 'execution')
   }
 
   /** 单条 occurrence（恢复 / 对账的持久事实入口）。 */

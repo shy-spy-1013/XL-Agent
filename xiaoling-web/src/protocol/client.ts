@@ -304,6 +304,7 @@ export class ChatClient {
     args: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<Awaited<ReturnType<typeof rpc<T>>>> {
+    signal?.throwIfAborted()
     const controller = new AbortController()
     const abort = (): void => {
       controller.abort()

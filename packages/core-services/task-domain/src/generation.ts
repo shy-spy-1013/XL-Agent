@@ -299,6 +299,7 @@ interface JobInternal extends ImageGenerationJobView {
   controller: AbortController
   settled: boolean
   timer: NodeJS.Timeout | undefined
+  detachAbort?: () => void
   request: ImageGenerateRequest
   adapter: ImageGenerationAdapter | undefined
   references: readonly ImageReferenceInput[]
@@ -437,6 +438,8 @@ export function createImageGenerationService(options: ImageGenerationServiceOpti
   ): void {
     if (job.settled) return
     job.settled = true
+    job.detachAbort?.()
+    delete job.detachAbort
     job.status = status
     job.settledAt = now()
     job.result = result
@@ -578,7 +581,32 @@ export function createImageGenerationService(options: ImageGenerationServiceOpti
         )
         return
       }
-      // 终态 / 存在性检查放在写盘前：任务被取消 / 完成之后不再制造新产物。
+      // 在内存中完成所有异步准备。等待任一缩略图期间取消，整批都不发布。
+      const thumbnailFailures: string[] = []
+      const thumbnails = new Map<number, Awaited<ReturnType<ImageThumbnailer['render']>>>()
+      const thumbnailer = options.thumbnailer
+      if (thumbnailer !== undefined) {
+        assertTaskActive(job.taskId)
+        for (const [index, image] of accepted.entries()) {
+          try {
+            const thumbnail = await thumbnailer.render({
+              data: image.data,
+              format: image.format,
+              maxLongEdge: IMAGE_GENERATION_LIMITS.thumbnailLongEdge,
+            })
+            if (job.settled) return
+            if (Math.max(thumbnail.width, thumbnail.height) > IMAGE_GENERATION_LIMITS.thumbnailLongEdge) {
+              throw new Error(`缩略图长边 ${Math.max(thumbnail.width, thumbnail.height)} > ${IMAGE_GENERATION_LIMITS.thumbnailLongEdge}`)
+            }
+            thumbnails.set(index, thumbnail)
+          } catch (error) {
+            if (job.settled) return
+            thumbnailFailures.push(`#${index} ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+      }
+      // 等待过程中任务也可能变为终态。从第一次写入到记账不再异步让出。
+      if (job.settled) return
       assertTaskActive(job.taskId)
       const adapterVersion = adapterRendererVersion(adapter)
       const rendererVersion = `${adapterVersion}+thumbnail:${options.thumbnailer?.version ?? 'none'}`
@@ -591,12 +619,11 @@ export function createImageGenerationService(options: ImageGenerationServiceOpti
       const jobBase = job.jobId.replace(/[^A-Za-z0-9_-]/gu, '_')
       const items: ImageGenerateItem[] = []
       const versionEntries: Array<Parameters<typeof recordArtifactVersions>[1]['entries'][number]> = []
-      const thumbnailFailures: string[] = []
       for (const [index, image] of accepted.entries()) {
         const extension = FORMAT_EXTENSION[image.format]
         const fileName = uniqueFileBase(jobBase, imageDir, index, extension)
         const absolute = join(imageDir, fileName)
-        writeFileSync(absolute, image.data)
+        writeFileSync(absolute, image.data, { flag: 'wx' })
         written.push(absolute)
         const relative = `${imageDirRelative}/${fileName}`
         versionEntries.push({
@@ -606,20 +633,12 @@ export function createImageGenerationService(options: ImageGenerationServiceOpti
           rendererVersion,
         })
         const item: ImageGenerateItem = { path: relative }
-        if (options.thumbnailer !== undefined) {
+        const thumbnail = thumbnails.get(index)
+        if (thumbnail !== undefined && thumbnailer !== undefined) {
           try {
-            const thumbnail = await options.thumbnailer.render({
-              data: image.data,
-              format: image.format,
-              maxLongEdge: IMAGE_GENERATION_LIMITS.thumbnailLongEdge,
-            })
-            if (job.settled) return
-            if (Math.max(thumbnail.width, thumbnail.height) > IMAGE_GENERATION_LIMITS.thumbnailLongEdge) {
-              throw new Error(`缩略图长边 ${Math.max(thumbnail.width, thumbnail.height)} > ${IMAGE_GENERATION_LIMITS.thumbnailLongEdge}`)
-            }
-            const thumbnailName = `${jobBase}-${index}.${FORMAT_EXTENSION[thumbnail.format]}`
+            const thumbnailName = uniqueFileBase(jobBase, thumbDir, index, FORMAT_EXTENSION[thumbnail.format])
             const thumbnailAbsolute = join(thumbDir, thumbnailName)
-            writeFileSync(thumbnailAbsolute, thumbnail.data)
+            writeFileSync(thumbnailAbsolute, thumbnail.data, { flag: 'wx' })
             written.push(thumbnailAbsolute)
             const thumbnailRelative = `${thumbDirRelative}/${thumbnailName}`
             item.thumbnailPath = thumbnailRelative
@@ -627,10 +646,10 @@ export function createImageGenerationService(options: ImageGenerationServiceOpti
               path: thumbnailRelative,
               kind: 'preview',
               runId: job.runId,
-              rendererVersion: `${options.thumbnailer.version}@long-edge<=${IMAGE_GENERATION_LIMITS.thumbnailLongEdge}`,
+              rendererVersion: `${thumbnailer.version}@long-edge<=${IMAGE_GENERATION_LIMITS.thumbnailLongEdge}`,
             })
           } catch (error) {
-            // 缩略图失败不等于原图失败：原图仍可用，但「上下文指针」缺失必须可见（PARTIAL）。
+            // 缩略图失败时保留可用原图并报告部分完成。
             thumbnailFailures.push(`#${index} ${error instanceof Error ? error.message : String(error)}`)
           }
         }
@@ -639,21 +658,23 @@ export function createImageGenerationService(options: ImageGenerationServiceOpti
         }
         items.push(item)
       }
-      // 版本链：一批一次事务（每个文件一版；缩略图记 preview）。
-      recordArtifactVersions(store, {
-        taskId: job.taskId,
-        workspaceRoot: job.workspaceRoot,
-        now: now(),
-        entries: versionEntries,
-      })
-      const costUsd = output.cost?.usd ?? null
-      writeUsage({
-        taskId: job.taskId,
-        runId: job.runId,
-        sessionId: job.sessionId,
-        provider: adapter.name,
-        count: items.length,
-        costEstimatedUsd: costUsd,
+      // 版本和用量必须一起提交，否则记账报错后会留下引用已移除文件的版本。
+      store.transaction(() => {
+        recordArtifactVersions(store, {
+          taskId: job.taskId,
+          workspaceRoot: job.workspaceRoot,
+          now: now(),
+          entries: versionEntries,
+        })
+        const costUsd = output.cost?.usd ?? null
+        writeUsage({
+          taskId: job.taskId,
+          runId: job.runId,
+          sessionId: job.sessionId,
+          provider: adapter.name,
+          count: items.length,
+          costEstimatedUsd: costUsd,
+        })
       })
       const partial = output.status === 'PARTIAL' || rejected.length > 0 || thumbnailFailures.length > 0
       const problems = [
@@ -672,15 +693,23 @@ export function createImageGenerationService(options: ImageGenerationServiceOpti
       )
     } catch (error) {
       if (job.settled) return
-      // 写盘 / 版本记录失败：清掉本次已写文件（不留下未登记的孤儿产物）。
-      for (const absolute of written) rmSync(absolute, { force: true })
+      // 一个文件清理失败也需要继续收尾，不能让二次异常掩盖首个错误或拖到超时。
+      let remaining = 0
+      for (const absolute of written) {
+        try {
+          rmSync(absolute, { force: true })
+        } catch {
+          remaining += 1
+        }
+      }
       const failure = error instanceof ImageGenerationError
         ? error
         : new ImageGenerationError(
           phase === 'adapter' ? 'ADAPTER_FAILED' : 'WRITE_FAILED',
           error instanceof Error ? error.message : String(error),
         )
-      failJob(job, failure.code, failure.message)
+      const detail = remaining ? `${failure.message}（${remaining} 个产物未能清理，请核对任务目录）` : failure.message
+      failJob(job, failure.code, detail)
     }
   }
 
@@ -711,24 +740,6 @@ export function createImageGenerationService(options: ImageGenerationServiceOpti
       if (authorized) consumedAuthorizationId = scope.referenceAuthorization!.id
     }
     checkBudget()
-    /**
-     * 一次性授权在**这里**消费：提交前的全部拒绝路径（附件 / 限制 / 预算）都还没走到这，
-     * 不会白烧一张票；从这里往下就是真正的派发。
-     */
-    if (consumedAuthorizationId !== null) {
-      let accepted = true
-      try {
-        accepted = scope.onReferenceAuthorizationConsumed?.(consumedAuthorizationId) !== false
-      } catch {
-        accepted = false
-      }
-      if (!accepted) {
-        throw new ImageGenerationError(
-          'REF_AUTH_REQUIRED',
-          '参考图外发授权已被消费 / 失效：本次没有派发，请重新批准后再试',
-        )
-      }
-    }
     const jobId = newJobId()
     const controller = new AbortController()
     const job: JobInternal = {
@@ -750,15 +761,33 @@ export function createImageGenerationService(options: ImageGenerationServiceOpti
       workspaceRoot,
       waiters: [],
     }
+    // 在所有准备工作之后检查取消。只在决定派发时消费一次性授权，已消费的票不自动退还。
+    const signal = scope.signal
+    if (consumedAuthorizationId !== null && !signal?.aborted) {
+      let accepted = true
+      try {
+        accepted = scope.onReferenceAuthorizationConsumed?.(consumedAuthorizationId) !== false
+      } catch {
+        accepted = false
+      }
+      if (!accepted) {
+        throw new ImageGenerationError(
+          'REF_AUTH_REQUIRED',
+          '参考图外发授权已被消费 / 失效：本次没有派发，请重新批准后再试',
+        )
+      }
+    }
     jobs.set(jobId, job)
-    if (scope.signal !== undefined) {
-      if (scope.signal.aborted) {
+    if (signal !== undefined) {
+      if (signal.aborted) {
         failJob(job, 'CANCELLED', '上游 Run 已取消', 'CANCELLED')
       } else {
-        scope.signal.addEventListener('abort', () => {
+        const onAbort = (): void => {
           controller.abort()
           if (!job.settled) failJob(job, 'CANCELLED', '上游 Run 已取消', 'CANCELLED')
-        }, { once: true })
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        job.detachAbort = () => signal.removeEventListener('abort', onAbort)
       }
     }
     if (!job.settled) {

@@ -297,21 +297,19 @@ export class AssistantNotificationsService implements AssistantNotificationsRpcP
       const manual = input.kind === 'bg_task' && (originChannel === 'web' || originChannel === 'pwa')
       pushSentCount = await this.dispatch(inserted.event, manual ? 'origin' : 'normal')
       if (this.closed) return { created: true, dndSuppressed, pushSentCount, event: inserted.event }
-      const stored = this.store.updateEventPushStats(eventKey, pushSentCount, false)
+      const stored = this.store.getEvent(eventKey)
       if (manual && originDeviceId !== null && stored?.readAt === null) {
         const timer = setTimeout(() => {
           this.escalations.delete(eventKey)
-          void this.escalate(eventKey).catch(error => {
-            try { this.onError?.(error) } catch { /* 异常回调不能逃出计时器 */ }
-          })
+          void this.escalate(eventKey).catch(error => this.reportError(error))
         }, this.escalationDelayMs)
         timer.unref()
         this.escalations.set(eventKey, timer)
       }
     }
 
-    this.safeNotifyChanged(eventKey, 'GENERATED')
     const latest = this.store.getEvent(eventKey) ?? inserted.event
+    if (latest.readAt === null) this.safeNotifyChanged(eventKey, 'GENERATED')
     return {
       created: true,
       dndSuppressed,
@@ -331,11 +329,22 @@ export class AssistantNotificationsService implements AssistantNotificationsRpcP
   private async escalate(key: string): Promise<void> {
     if (!this.canEscalate(key)) return
     const event = this.store.getEvent(key)!
-    const sent = await this.dispatch(event, 'escalate')
-    if (!this.closed && sent) this.store.updateEventPushStats(key, event.pushSentCount + sent, false)
+    await this.dispatch(event, 'escalate')
   }
 
   private async dispatch(event: NotificationEventView, mode: 'normal' | 'origin' | 'escalate'): Promise<number> {
+    const delivered: StoredPushDevice[] = []
+    const sent = await this.sendEvent(event, mode, delivered)
+    if (this.closed || !sent) return sent
+    const stored = this.store.updateEventPushStats(event.eventKey, event.pushSentCount + sent, false)
+    // 已读时回执尚未返回，markRead 还不知道哪些设备已经收到。只消撤本次确实发出的通知。
+    if (stored && stored.readAt !== null && delivered.length) {
+      await this.dismiss(stored.eventKey, delivered, stored.readByDeviceId)
+    }
+    return sent
+  }
+
+  private async sendEvent(event: NotificationEventView, mode: 'normal' | 'origin' | 'escalate', delivered: StoredPushDevice[]): Promise<number> {
     const { eventKey, kind, sourceId, title, targetSessionId, originChannel, originDeviceId } = event
     if (kind === 'test') return 0
     const url = buildTargetUrl(eventKey, kind, sourceId)
@@ -351,7 +360,7 @@ export class AssistantNotificationsService implements AssistantNotificationsRpcP
         fallback = '微信消息发送失败，已改用网页推送。'
       }
     }
-    if (this.closed || (mode === 'escalate' && !this.canEscalate(eventKey))) return 0
+    if (this.closed || this.store.getEvent(eventKey)?.readAt !== null) return externalCount
     const preview = limitBody(event.body, 360, '…')
     const targets = mode === 'escalate'
       ? this.store.listPushEnabledDevices().filter(device => device.deviceId !== originDeviceId)
@@ -359,7 +368,12 @@ export class AssistantNotificationsService implements AssistantNotificationsRpcP
     return externalCount + await this.deliverToDevices(targets, {
       action: 'notify', eventKey, tag: eventKey, kind, sourceId, title, targetSessionId, url,
       body: fallback ? preview + '\n' + fallback : preview,
-    }, mode === 'escalate')
+    }, mode === 'escalate', delivered)
+  }
+
+  private async dismiss(eventKey: string, devices: readonly StoredPushDevice[], reader: string | null) {
+    const targets = devices.filter(device => device.deviceId !== reader)
+    await this.deliverToDevices(targets, { action: 'dismiss', eventKey, tag: eventKey })
   }
 
   async markRead(input: {
@@ -389,20 +403,12 @@ export class AssistantNotificationsService implements AssistantNotificationsRpcP
       this.escalations.delete(eventKey)
     }
     for (const item of changed) {
+      if (this.closed) break
       this.safeSyncUnderlyingRead(item.kind, item.sourceId)
       this.safeNotifyChanged(item.eventKey, 'DELIVERED')
       // 没有发出过系统通知时，只同步站内已读，无需向手机发送消撤。
-      if (item.pushSentCount === 0) continue
-      const dismissTargets = this.store.listPushEnabledDevices()
-        .filter((device) => deviceId === null || device.deviceId !== deviceId)
-      if (dismissTargets.length > 0) {
-        const dismissPayload: NotificationPushPayload = {
-          action: 'dismiss',
-          eventKey: item.eventKey,
-          tag: item.eventKey,
-        }
-        await this.deliverToDevices(dismissTargets, dismissPayload)
-      }
+      if (item.pushSentCount === 0 || this.closed) continue
+      await this.dismiss(item.eventKey, this.store.listPushEnabledDevices(), deviceId)
     }
 
     // 即使通知账本里没有未读项，只要传了 sourceId 且非递归重入，也通知在线端刷新。
@@ -454,36 +460,48 @@ export class AssistantNotificationsService implements AssistantNotificationsRpcP
     return this.store.listPushEnabledDevices()
   }
 
-  private async deliverToDevices(devices: readonly StoredPushDevice[], payload: NotificationPushPayload, escalation = false): Promise<number> {
+  private async deliverToDevices(devices: readonly StoredPushDevice[], payload: NotificationPushPayload, escalation = false, delivered?: StoredPushDevice[]): Promise<number> {
     if (devices.length === 0) return 0
     const body = JSON.stringify(payload)
     let sent = 0
     for (const device of devices) {
-      if (this.closed || (escalation && !this.canEscalate(payload.eventKey))) break
+      if (this.closed || (escalation && this.isQuietHours())) break
+      if (delivered && this.store.getEvent(payload.eventKey)?.readAt !== null) break
       if (device.subscription === null) continue
+      const current = this.store.getStoredPushDevice(device.deviceId)
+      if (!current?.pushEnabled || current.subscription?.endpoint !== device.subscription.endpoint
+        || current.subscription.keys.p256dh !== device.subscription.keys.p256dh
+        || current.subscription.keys.auth !== device.subscription.keys.auth) continue
       try {
         await this.pushSender.send(device.subscription, body, {
           vapidDetails: this.vapid,
           TTL: payload.action === 'dismiss' ? 300 : 3600,
         })
         sent += 1
+        delivered?.push(device)
       } catch (error) {
         if (this.closed) break
         if (isExpiredSubscriptionError(error)) {
-          this.store.clearPushSubscription(device.deviceId, this.now())
+          this.store.clearPushSubscription(device.deviceId, this.now(), device.subscription)
           continue
         }
-        this.onError?.(error)
+        this.reportError(error)
       }
     }
     return sent
   }
 
+  private reportError(error: unknown) {
+    try {
+      void Promise.resolve(this.onError?.(error)).catch(() => {})
+    } catch { /* 诊断失败不影响其他设备 */ }
+  }
+
   private safeNotifyChanged(eventKey: string, state: 'GENERATED' | 'DELIVERED' | 'FAILED'): void {
     try {
-      this.onChanged?.({ eventKey, state })
+      void Promise.resolve(this.onChanged?.({ eventKey, state })).catch(error => this.reportError(error))
     } catch (error) {
-      this.onError?.(error)
+      this.reportError(error)
     }
   }
 
@@ -492,9 +510,9 @@ export class AssistantNotificationsService implements AssistantNotificationsRpcP
     if (this.syncingSourceIds.has(sourceId)) return
     this.syncingSourceIds.add(sourceId)
     try {
-      this.onSyncUnderlyingRead({ kind, sourceId })
+      void Promise.resolve(this.onSyncUnderlyingRead({ kind, sourceId })).catch(error => this.reportError(error))
     } catch (error) {
-      this.onError?.(error)
+      this.reportError(error)
     } finally {
       this.syncingSourceIds.delete(sourceId)
     }

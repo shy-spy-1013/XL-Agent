@@ -68,6 +68,7 @@ export {
 } from './dashboard.ts'
 export {
   buildEffectivePriceTable,
+  buildUsagePriceTable,
   loadPiAiPriceCatalog,
   getPiAiCatalogDiagnostics,
   modelPriceKey,

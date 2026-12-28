@@ -244,9 +244,12 @@ function clampSegmentsToCharBudget(
       kept.push(seg)
       totalChars += seg.text.length
     } else {
-      const clipped = `${seg.text.slice(0, remaining)}\n…（文档提取文字已达到 ${maxChars.toLocaleString('en-US')} 字上限，后续内容已截断）`
+      // 预算按 UTF-16 单元计，边界位于代理对中间时少取一个单元。
+      const end = seg.text.codePointAt(remaining - 1)! > 0xffff ? remaining - 1 : remaining
+      const prefix = seg.text.slice(0, end)
+      const clipped = `${prefix}\n…（文档提取文字已达到 ${maxChars.toLocaleString('en-US')} 字上限，后续内容已截断）`
       kept.push({ ...seg, text: clipped, charCount: clipped.length })
-      totalChars += remaining
+      totalChars += prefix.length
       truncated = true
       break
     }
@@ -541,7 +544,9 @@ async function parseXlsxBytes(
       const colLimit = Math.max(row.cellCount, row.actualCellCount)
       let rowNonEmpty = false
       for (let c = 1; c <= colLimit; c += 1) {
-        const val = formatExcelCellValue(row.getCell(c).value).replace(/\r?\n/gu, ' ').replace(/\|/gu, '\\|').trim()
+        const cell = row.getCell(c)
+        // ExcelJS 的 value 副本可能省略 0 和 false，result 仍保留原始缓存值。
+        const val = formatExcelCellValue(cell.result ?? cell.value).replace(/\r?\n/gu, ' ').replace(/\|/gu, '\\|').trim()
         if (val.length > 0) rowNonEmpty = true
         values.push(val)
       }

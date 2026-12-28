@@ -195,6 +195,7 @@ export function extractMoneyMentions(text: string): MoneyMention[] {
 
     // 确认右侧不是紧跟“年/月/日/层/公里”等非金额单位
     const rightSlice = text.slice(end, Math.min(text.length, end + 10))
+    if (/^\s*[%％]/u.test(rightSlice)) continue
     const trimmedRaw = raw.trim()
     const endsWithScaleOrCurrency = /(?:万|千|仟|百|佰|元|块|圆|w|W|k|K)$/u.test(trimmedRaw)
     if (!endsWithScaleOrCurrency && NON_MONEY_UNIT_LOOKAHEAD.test(rightSlice)) continue

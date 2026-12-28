@@ -30,49 +30,7 @@ export interface MaskedInputStreams {
  * @returns 输入内容（可能为空串），或用户取消 / 非终端时的 `undefined`。
  */
 export async function readMaskedLine(prompt: string, streams: MaskedInputStreams = {}): Promise<string | undefined> {
-  const input = streams.input ?? process.stdin
-  const output = streams.output ?? process.stdout
-  if (input.isTTY !== true || typeof input.setRawMode !== 'function') return undefined
-
-  output.write(prompt)
-  const previousRaw = input.isRaw === true
-  input.setRawMode(true)
-  input.resume()
-  input.setEncoding('utf8')
-
-  return await new Promise<string | undefined>((resolve) => {
-    let buffer = ''
-    const finish = (value: string | undefined): void => {
-      input.off('data', onData)
-      input.setRawMode(previousRaw)
-      input.pause()
-      output.write('\n')
-      resolve(value)
-    }
-    const onData = (raw: string | Buffer): void => {
-      const text = typeof raw === 'string' ? raw : raw.toString('utf8')
-      for (const char of text) {
-        if (char === '\r' || char === '\n') {
-          finish(buffer)
-          return
-        }
-        if (char === '\u0003' || char === '\u0004') {
-          finish(undefined)
-          return
-        }
-        if (char === '\u007f' || char === '\b') {
-          if (buffer.length > 0) {
-            buffer = buffer.slice(0, -1)
-            output.write('\b \b')
-          }
-          continue
-        }
-        buffer += char
-        output.write('*')
-      }
-    }
-    input.on('data', onData)
-  })
+  return readTerminalLine(prompt, streams, true)
 }
 
 /**
@@ -86,48 +44,68 @@ export async function readMaskedLine(prompt: string, streams: MaskedInputStreams
  * @returns 输入内容（可能为空串），或用户取消 / 非终端时的 `undefined`。
  */
 export async function readConfirmLine(prompt: string, streams: MaskedInputStreams = {}): Promise<string | undefined> {
+  return readTerminalLine(prompt, streams, false)
+}
+
+async function readTerminalLine(prompt: string, streams: MaskedInputStreams, masked: boolean): Promise<string | undefined> {
   const input = streams.input ?? process.stdin
   const output = streams.output ?? process.stdout
-  if (input.isTTY !== true || typeof input.setRawMode !== 'function') return undefined
+  if (input.isTTY !== true || typeof input.setRawMode !== 'function' || input.destroyed || input.readableEnded) return undefined
 
   output.write(prompt)
   const previousRaw = input.isRaw === true
-  input.setRawMode(true)
-  input.resume()
-  input.setEncoding('utf8')
-
-  return await new Promise<string | undefined>((resolve) => {
-    let buffer = ''
+  return new Promise<string | undefined>((resolve, reject) => {
+    const buffer: string[] = []
+    let done = false
     const finish = (value: string | undefined): void => {
+      if (done) return
+      done = true
       input.off('data', onData)
-      input.setRawMode(previousRaw)
-      input.pause()
-      output.write('\n')
-      resolve(value)
+      input.off('end', cancel)
+      input.off('close', cancel)
+      input.off('error', cancel)
+      try {
+        input.setRawMode(previousRaw)
+        input.pause()
+        output.write('\n')
+        resolve(value)
+      } catch {
+        // 终端已断开，不能继续使用未确认的输入。
+        resolve(undefined)
+      }
     }
-    const onData = (raw: string | Buffer): void => {
+    const cancel = () => finish(undefined)
+    const consume = (raw: string | Buffer): void => {
       const text = typeof raw === 'string' ? raw : raw.toString('utf8')
       for (const char of text) {
-        if (char === '\r' || char === '\n') {
-          finish(buffer)
-          return
-        }
-        if (char === '\u0003' || char === '\u0004') {
-          finish(undefined)
-          return
-        }
+        if (char === '\r' || char === '\n') return finish(buffer.join(''))
+        if (char === '\u0003' || char === '\u0004') return cancel()
         if (char === '\u007f' || char === '\b') {
           if (buffer.length > 0) {
-            buffer = buffer.slice(0, -1)
+            buffer.pop()
             output.write('\b \b')
           }
           continue
         }
-        buffer += char
-        output.write(char)
+        buffer.push(char)
+        output.write(masked ? '*' : char)
       }
     }
-    input.on('data', onData)
+    const onData = (raw: string | Buffer): void => {
+      try { consume(raw) } catch { cancel() }
+    }
+    input.once('end', cancel)
+    input.once('close', cancel)
+    input.once('error', cancel)
+    try {
+      input.setRawMode(true)
+      input.setEncoding('utf8')
+      input.on('data', onData)
+      input.resume()
+    } catch (error) {
+      reject(error)
+      cancel()
+    }
   })
 }
 

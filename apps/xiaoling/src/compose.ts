@@ -467,22 +467,23 @@ export async function composeXiaoling(options: XiaolingComposeOptions): Promise<
   })
   const sessionFiles = new SessionFilesService({ store })
 
+  type WorkerHandle = {
+    agent: {
+      id: unknown
+      session: Session
+      cancel(cause: { kind: 'user' }): void
+      followup(msg: unknown): void
+      steer?(msg: unknown): void
+      whenIdle(): Promise<void>
+    }
+    dispose(): Promise<void>
+  }
   const launchedCtxAny = launched.ctx as unknown as {
     on?(event: string, handler: (...args: never[]) => unknown): () => void
     sessions?: { get?(id: string): Session | undefined }
     agents?: {
       get(id: ReturnType<typeof SessionId>): { session?: unknown } | undefined
-      create?(input: { sessionId: ReturnType<typeof SessionId>; agentOptions: Record<string, unknown> }): Promise<{
-        agent: {
-          id: unknown
-          session: Session
-          cancel(cause: { kind: 'user' }): void
-          followup(msg: unknown): void
-          steer?(msg: unknown): void
-          whenIdle(): Promise<void>
-        }
-        dispose(): Promise<void>
-      }>
+      create?(input: { sessionId: ReturnType<typeof SessionId>; agentOptions: Record<string, unknown> }): Promise<WorkerHandle>
     }
   }
 
@@ -561,7 +562,7 @@ export async function composeXiaoling(options: XiaolingComposeOptions): Promise<
       goal: workerCtx.goal,
       requestedEpisodeId: workerCtx.episodeId,
     })
-    const readOnly = workerCtx.readOnlyFinish || (briefing && workerCtx.goal.includes('只读'))
+    const readOnly = workerCtx.readOnlyFinish || briefing
     assistant.registerBackgroundTaskWorker(workerCtx.workerSessionId, {
       ...(skill ? { skillWorker: skill, skillMail: skill.triggerMode === 'mail', allowSkillLocalWrites: true, onLocalWrite } : {}),
       briefing,
@@ -573,7 +574,7 @@ export async function composeXiaoling(options: XiaolingComposeOptions): Promise<
       sourceSessionId: workerCtx.sourceSessionId,
       getSourceSessionEvents,
       ...(baggageSection.length > 0 ? { baggageSection } : {}),
-      goal: briefing ? (readOnly ? '今日晨报。只读汇总。' : '今日晨报。') : workerCtx.goal,
+      goal: briefing ? '今日晨报。只读汇总。' : workerCtx.goal,
       maxSteps: workerCtx.maxSteps,
       onProgress: (info) => workerCtx.onProgress(info),
       onFileCreated: file => {
@@ -582,55 +583,77 @@ export async function composeXiaoling(options: XiaolingComposeOptions): Promise<
         workerCtx.onFileCreated(file)
       },
     })
-    const handle = await launchedCtxAny.agents.create({
-      sessionId: SessionId(workerCtx.workerSessionId),
-      agentOptions: {
-        provider: effective.provider,
-        model: effective.model,
-        ...(selection?.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
-      },
-    })
-    const offWorkerModel = launchedCtxAny.on?.('llm/stream', ((streamOpts: GenerateOptions, next: () => AsyncIterable<StreamChunk>) => {
-      if (String(streamOpts?.sessionId ?? '') === workerCtx.workerSessionId) {
-        workerCtx.onModelInvoked()
-      }
-      return next()
-    }) as never)
-    workerCtx.registerSteer((instruction) => {
-      if (typeof handle.agent.steer !== 'function') return false
+    // 登记必须先于会话创建。创建可能失败或比取消、超时更晚返回。
+    let acquired: WorkerHandle | undefined
+    let offWorkerModel: (() => void) | undefined
+    let offAgentError: (() => void) | undefined
+    let unregistering: Promise<void> | undefined
+    const cleanupError = (error: unknown): void => {
+      // 清理和诊断错误不得覆盖任务结果，也不得改变已发生的费用归属。
       try {
-        handle.agent.steer(createUserMessage({
-          content: [{ type: 'text', text: `【用户运行中方向调整（请保留已查资料并立即按此补充或调整方向）】\n${instruction}` }],
-          source: { kind: 'user' },
-        }))
-        return true
-      } catch {
-        return false
-      }
-    })
-    let agentError: string | null = null
-    const offAgentError = launchedCtxAny.on?.('agent/error', ((payload: { agent?: { id: unknown }; failure?: unknown; error?: unknown }) => {
-      if (String(payload?.agent?.id) !== workerCtx.workerSessionId) return
-      const err = payload.failure ?? payload.error
-      const code = typeof (err as { code?: unknown } | null)?.code === 'string' ? (err as { code: string }).code.trim() : ''
-      const msg = err instanceof Error
-        ? err.message
-        : typeof err === 'object' && err !== null && typeof (err as { message?: unknown }).message === 'string'
-          ? (err as { message: string }).message
-          : String(err ?? '模型执行失败')
-      agentError = code.length > 0 && !msg.includes(code) ? `${code} · ${msg}` : msg
-    }) as never)
+        void Promise.resolve(options.backgroundTasks?.onError?.(error)).catch(() => {})
+      } catch { /* 诊断回调可能同步抛错 */ }
+    }
+    const unregister = () => {
+      unregistering ??= assistant.unregisterBackgroundTaskWorker(workerCtx.workerSessionId).catch(cleanupError)
+      return unregistering
+    }
     const onAbort = (): void => {
+      if (!acquired) {
+        void unregister()
+        return
+      }
       try {
-        handle.agent.cancel({ kind: 'user' })
-      } catch {
-        // 退出期尽力而为
+        acquired.agent.cancel({ kind: 'user' })
+      } catch (error) {
+        cleanupError(error)
       }
     }
-    if (workerCtx.signal.aborted) onAbort()
-    else workerCtx.signal.addEventListener('abort', onAbort, { once: true })
+    workerCtx.signal.addEventListener('abort', onAbort, { once: true })
 
     try {
+      workerCtx.signal.throwIfAborted()
+      const handle = await launchedCtxAny.agents.create({
+        sessionId: SessionId(workerCtx.workerSessionId),
+        agentOptions: {
+          provider: effective.provider,
+          model: effective.model,
+          ...(selection?.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+        },
+      })
+      acquired = handle
+      workerCtx.signal.throwIfAborted()
+      offWorkerModel = launchedCtxAny.on?.('llm/stream', ((streamOpts: GenerateOptions, next: () => AsyncIterable<StreamChunk>) => {
+        if (String(streamOpts?.sessionId ?? '') === workerCtx.workerSessionId) {
+          workerCtx.onModelInvoked()
+        }
+        return next()
+      }) as never)
+      workerCtx.registerSteer((instruction) => {
+        if (typeof handle.agent.steer !== 'function') return false
+        try {
+          handle.agent.steer(createUserMessage({
+            content: [{ type: 'text', text: `【用户运行中方向调整（请保留已查资料并立即按此补充或调整方向）】\n${instruction}` }],
+            source: { kind: 'user' },
+          }))
+          return true
+        } catch {
+          return false
+        }
+      })
+      let agentError: string | null = null
+      offAgentError = launchedCtxAny.on?.('agent/error', ((payload: { agent?: { id: unknown }; failure?: unknown; error?: unknown }) => {
+        if (String(payload?.agent?.id) !== workerCtx.workerSessionId) return
+        const err = payload.failure ?? payload.error
+        const code = typeof (err as { code?: unknown } | null)?.code === 'string' ? (err as { code: string }).code.trim() : ''
+        const msg = err instanceof Error
+          ? err.message
+          : typeof err === 'object' && err !== null && typeof (err as { message?: unknown }).message === 'string'
+            ? (err as { message: string }).message
+            : String(err ?? '模型执行失败')
+        agentError = code.length > 0 && !msg.includes(code) ? `${code} · ${msg}` : msg
+      }) as never)
+      workerCtx.signal.throwIfAborted()
       handle.agent.followup(createUserMessage({
         content: [{ type: 'text', text: briefingData?.fenced ?? workerCtx.goal }],
         source: { kind: 'user' },
@@ -655,10 +678,11 @@ export async function composeXiaoling(options: XiaolingComposeOptions): Promise<
       }
     } finally {
       workerCtx.signal.removeEventListener('abort', onAbort)
-      offWorkerModel?.()
-      offAgentError?.()
-      await handle.dispose().catch(() => undefined)
-      await assistant.unregisterBackgroundTaskWorker(workerCtx.workerSessionId)
+      for (const off of [offWorkerModel, offAgentError]) {
+        try { off?.() } catch (error) { cleanupError(error) }
+      }
+      try { await acquired?.dispose() } catch (error) { cleanupError(error) }
+      await unregister()
     }
   }
 

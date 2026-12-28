@@ -110,9 +110,10 @@ export class WebDavCloudDriveTransport implements CloudDriveTransport {
     }
     const httpAgent = new HttpAgent()
     httpAgent.createConnection = () => { throw new Error('网盘仅允许加密连接') }
-    const client = createClient(url, { username: c.email, password: c.appPassword, httpsAgent: agent, httpAgent })
-    try { return await withDriveRetry(() => run(client, AbortSignal.timeout(30000))) }
-    finally { agent.destroy(); httpAgent.destroy() }
+    try {
+      const client = createClient(url, { username: c.email, password: c.appPassword, httpsAgent: agent, httpAgent })
+      return await withDriveRetry(() => run(client, AbortSignal.timeout(30000)))
+    } finally { agent.destroy(); httpAgent.destroy() }
   }
 
   async listDirectory(c: DriveCredentials, path: string) {

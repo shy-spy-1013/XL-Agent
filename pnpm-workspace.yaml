@@ -11,3 +11,24 @@ allowBuilds:
   protobufjs: false
 minimumReleaseAgeExclude:
   - fflate@0.8.4
+
+# Use patched releases for dependencies pinned by upstream clients and parsers.
+overrides:
+  '@deepseek-ai/dsh-mcp-client>@modelcontextprotocol/client': 2.5.0
+  '@deepseek-ai/dsh-http-proxy>undici': 8.14.1
+  'cross-spawn@7': 7.1.2
+  'exceljs>unzipper': 0.12.5
+  'exceljs>uuid': 11.1.1
+  'hono@4': 4.13.28
+  'htmlparser2@10>domutils': 4.1.2
+  'semver@6': 6.3.2
+  'semver@7': 7.8.6
+  'webdav>minimatch': 11.0.12
+  'ws@8': 8.23.4
+  'zod@4.4.3': 4.6.7
+
+# Keep optional peer integrations on versions supported by their consumers.
+packageExtensions:
+  'openai@7.19.0':
+    optionalDependencies:
+      undici: 8.14.1

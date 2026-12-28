@@ -477,7 +477,7 @@ async function main(): Promise<number> {
       isOwnerModelSession: (sessionId) => app.runtime.effectiveSessionModel(sessionId).provider === FRIEND_OWNER_PROVIDER_ID,
       isAllowedModelTarget: (rawTarget) => app.runtime.isAllowedFriendModelTarget(rawTarget),
       allowPrivateBaseUrl: process.env.WP4_STUB_MODE !== undefined,
-      log: (line) => process.stderr.write(`${binName}: ${line}\n`),
+      log: (line) => process.stderr.write(line.startsWith('friend-mode:') ? `${line}\n` : `${binName}: ${line}\n`),
     })
     const friendRoute = friendDefaultRouteToSeed(process.env, app.store, String(handle.agent.id))
     if (friendRoute !== null) {
@@ -498,12 +498,12 @@ async function main(): Promise<number> {
     const topic = (app.bus as unknown as { expose(id: unknown): string }).expose(handle.agent.id)
     const origin = ctx.webServer.getOrigin()
     const browserUrl = ctx.connection.authenticatedUrl(`${origin}/`)
+    const { publishStartupLogin } = await import('@personal/web-auth/startup')
+    publishStartupLogin({ name: binName, origin, passcode: passcodeEnabled, browserUrl })
     process.stdout.write(
       `${binName}: 晓灵就绪 · 数据目录 ${home} · ${origin}\n`
       + `${binName}: 会话 ${String(SessionId(String(handle.agent.id)))}（${opened.restored ? `恢复既有会话，库内 ${opened.eventCount} 条事件` : '新建会话'}）· 主题 ${topic} · 模型 ${selection.provider}/${selection.model}（凭证 ${info.source ?? '未配置'}）\n`
-      + (passcodeEnabled
-        ? `${binName}: 固定口令登录已启用：请访问 ${origin}/login\n`
-        : `${binName}: 在浏览器打开这条 URL（token 仅本进程有效，不要外传）：\n${binName}: ${browserUrl}\n`)
+      + (passcodeEnabled ? `${binName}: 固定口令登录已启用：请访问 ${origin}/login\n` : '')
       + (xiaolingDistBuilt() ? '' : `${binName}: 还没有前端产物 ${XIAOLING_DIST_INDEX}，先 pnpm --filter @personal/xiaoling-web run build。\n`)
       + `${binName}: Ctrl+C 退出。\n`,
     )

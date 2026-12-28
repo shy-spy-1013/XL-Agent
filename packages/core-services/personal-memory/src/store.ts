@@ -772,12 +772,19 @@ export class PersonalMemoryStore {
 
   /** FTS 全量重建（写入 / 归档 / 恢复异常后的自愈入口）。 */
   rebuildFts(): void {
-    this.db.exec('DELETE FROM personal_memory_fts')
-    const rows = this.db
-      .prepare("SELECT id, content, scope_label FROM personal_memories WHERE status = 'active'")
-      .all() as unknown as Array<{ id: string; content: string; scope_label: string }>
-    const insert = this.db.prepare('INSERT INTO personal_memory_fts(memory_id, content, scope_label) VALUES (?, ?, ?)')
-    for (const row of rows) insert.run(row.id, row.content, row.scope_label)
+    // 只重建派生索引，失败时保留旧索引，不递增记忆版本。
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db.exec('DELETE FROM personal_memory_fts')
+      this.db.exec(`
+        INSERT INTO personal_memory_fts(memory_id, content, scope_label)
+        SELECT id, content, scope_label FROM personal_memories WHERE status = 'active'
+      `)
+      this.db.exec('COMMIT')
+    } catch (error) {
+      try { this.db.exec('ROLLBACK') } catch { /* 保留重建失败的原始错误 */ }
+      throw error
+    }
   }
 
   private syncFts(row: PersonalMemoryRow): void {

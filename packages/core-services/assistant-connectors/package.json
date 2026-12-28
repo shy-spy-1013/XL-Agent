@@ -8,16 +8,12 @@
     "./contract": "./src/contract.ts"
   },
   "dependencies": {
-    "@modelcontextprotocol/client": "2.2.0",
+    "@modelcontextprotocol/client": "2.5.0",
     "undici": "7.30.5",
     "@personal/assistant-clippings": "workspace:*",
     "imapflow": "^1.0.184",
     "mailparser": "^3.7.2",
-    "nodemailer": "^6.10.0",
-    "webdav": "^5.12.0"
-  },
-  "devDependencies": {
-    "@types/mailparser": "^3.4.5",
-    "@types/nodemailer": "^6.4.17"
+    "nodemailer": "10.6.7",
+    "webdav": "5.12.1"
   }
 }

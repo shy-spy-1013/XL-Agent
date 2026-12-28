@@ -82,14 +82,22 @@ export async function classifyUnknownMail(mail: InboxMail, classify: MailClassif
     from, subject, preview: codeMail.test(preview) ? '含验证码，已隐藏' : redactConnectorText(preview).slice(0, 240),
   }))
   const signal = AbortSignal.any([stop, AbortSignal.timeout(timeoutMs)])
+  let onAbort: (() => void) | undefined
   try {
     signal.throwIfAborted()
-    return await Promise.race([
-      classify(data, signal),
-      new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })),
-    ])
+    const classification = classify(data, signal)
+    const stopped = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason)
+      if (signal.aborted) onAbort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+    })
+    const result = await Promise.race([stopped, classification])
+    signal.throwIfAborted()
+    return result
   } catch {
     return undefined
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort)
   }
 }
 

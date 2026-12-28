@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./passcode": "./src/passcode.ts",
+    "./startup": "./src/startup.ts",
     "./package.json": "./package.json"
   },
   "dependencies": {

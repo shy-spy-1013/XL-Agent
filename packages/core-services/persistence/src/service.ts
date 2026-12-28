@@ -519,6 +519,8 @@ export class SqliteSessionHandle implements SessionHandle {
     // 写队列排干后再读：append 已解析就一定能读到（freshness 契约的更强版本）。
     // 读面不因历史上已被 append 调用方看见的写失败而报错；屏障语义仍由 flush/pending 负责。
     await this.service.drainQueue(this.id)
+    // 等待前序写入时读取可能已被取消，查库前再确认一次。
+    throwIfAborted(options?.signal)
     const events = this.service.store.readEvents(this.id, offset, length)
     return { eventState: 'detached', events: validateStoredEvents(this.header, events) }
   }

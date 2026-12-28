@@ -137,10 +137,15 @@ export class AssistantWatchesService {
     return this.db.prepare(`SELECT checked_at AS checkedAt,outcome,summary,duration_ms AS durationMs,
       estimated_cost AS estimatedCost FROM watch_checks WHERE watch_id=? ORDER BY checked_at DESC,rowid DESC`).all(id)
   }
+  private stopCheck(id: string) {
+    const active = this.running.get(id)
+    this.running.delete(id)
+    active?.abort()
+  }
   update(id: string, action: 'pause' | 'resume' | 'cancel' | 'delete') {
     if (action === 'delete') {
       const deleted = !!this.db.prepare('DELETE FROM watches WHERE id=?').run(id).changes
-      this.running.get(id)?.abort()
+      this.stopCheck(id)
       return { deleted }
     }
     const now = this.now()
@@ -152,7 +157,7 @@ export class AssistantWatchesService {
     const changed = this.db.prepare(`UPDATE watches SET status=?,updated_at=?,next_run_at=?,run_id=NULL,lease_until=NULL
       WHERE id=? AND status=?`).run(status, now, next, id, w.status)
     if (!changed.changes) throw new Error('追踪状态已变化')
-    this.running.get(id)?.abort()
+    this.stopCheck(id)
     if (action === 'resume' && (now >= w.expiresAt || w.checkCount >= w.maxChecks)) void this.checkNow(id)
     return this.get(id)!
   }
@@ -166,7 +171,7 @@ export class AssistantWatchesService {
       WHERE id=? AND status IN ('active','paused') AND (expires_at<=? OR (check_count>=max_checks AND (run_id IS NULL OR lease_until<=?)))
       RETURNING ` + columns).get(now, id, now, now) as unknown as Watch | undefined
     if (expired) {
-      this.running.get(id)?.abort()
+      this.stopCheck(id)
       await this.announce(expired)
       return expired
     }
@@ -188,14 +193,26 @@ export class AssistantWatchesService {
     let outcome: 'hit' | 'unchanged' | 'impossible' | 'error' = 'error'
     let estimatedCost: number | null = null
     let summary = '检查暂时失败'
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(Math.min(90000, w.expiresAt - now))])
+    let onAbort: (() => void) | undefined
     try {
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(Math.min(90000, w.expiresAt - now))])
-      const result = parseWatchResult(await this.options.check(w, signal, cny => { estimatedCost = cny }))
+      const check = this.options.check(w, signal, cny => {
+        if (!signal.aborted && Number.isFinite(cny) && cny >= 0) estimatedCost = cny
+      })
+      const stopped = new Promise<never>((_, reject) => {
+        onAbort = () => reject(signal.reason)
+        if (signal.aborted) onAbort()
+        else signal.addEventListener('abort', onAbort, { once: true })
+      })
+      const result = parseWatchResult(await Promise.race([stopped, check]))
       signal.throwIfAborted()
       outcome = result.outcome
       summary = result.summary
     } catch { /* 不存供应商响应或密钥 */ }
-    finally { this.running.delete(id) }
+    finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort)
+      if (this.running.get(id) === controller) this.running.delete(id)
+    }
     if (this.closed || controller.signal.aborted) return
     const at = this.now()
     const status = at >= w.expiresAt ? 'expired' : outcome === 'hit' ? 'resolved' : outcome === 'impossible' ? 'impossible'
@@ -221,13 +238,14 @@ export class AssistantWatchesService {
     await Promise.all(due.map(row => this.checkNow(String(row.id), false)))
   }
   start() {
-    if (this.timer) return
+    if (this.closed || this.timer) return
     const poll = () => { void this.tick().catch(() => {}) }
     this.timer = setInterval(poll, 60000)
     this.timer.unref()
     poll()
   }
   close() {
+    if (this.closed) return
     this.closed = true
     clearInterval(this.timer)
     for (const c of this.running.values()) c.abort()

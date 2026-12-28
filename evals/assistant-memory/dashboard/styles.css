@@ -287,3 +287,22 @@ body{margin:0;background:light-dark(#f5f7f7,#13191f)}
  #xl-lab .batch-chip{padding:6px 8px;gap:5px}
 }
 #xl-lab .cell.missing{color:var(--mute);opacity:.65;cursor:default}
+#xl-lab .blind{max-width:940px}
+#xl-lab .blind .rail{height:5px;width:100%}
+#xl-lab .blind .chapter{display:grid;gap:14px}
+#xl-lab .blind .evidence{max-height:none;overflow-wrap:anywhere}
+#xl-lab .evidence :is(pre,p){white-space:pre-wrap;overflow-wrap:anywhere}
+#xl-lab .evidence .speaker{color:var(--teal);margin-top:10px}
+#xl-lab .pill.blocked{color:var(--fail);background:color-mix(in srgb,var(--fail) 10%,var(--surface))}
+#xl-lab .states{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr));gap:8px;margin:12px 0}
+#xl-lab .states details{border:1px solid var(--line);padding:10px 12px;border-radius:10px}
+#xl-lab .states details[open]{grid-column:1/-1}
+#xl-lab .states summary{color:var(--teal);font-weight:550}
+#xl-lab .states small{display:block;margin:10px 0 4px}
+#xl-lab .states p+p{margin-top:6px}
+#xl-lab .blind button:disabled{opacity:.5;cursor:default}
+@container lab (max-width:560px){
+ #xl-lab .blind .pad{padding:14px}
+ #xl-lab .blind .tabs button{padding-inline:7px}
+ #xl-lab .blind .spread{gap:8px}
+}

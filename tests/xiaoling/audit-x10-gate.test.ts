@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { expect, it } from 'vitest'
-import type { EvalRunSummary } from '../../evals/assistant-memory/summary-gate.ts'
+import { validateEvalSummary, type EvalRunSummary } from '../../evals/assistant-memory/summary-gate.ts'
 
 function sample(): EvalRunSummary {
   return {
@@ -35,6 +35,43 @@ function run(summary: EvalRunSummary, prefix: string[] = []) {
 
 it('完整合成摘要可独立放行', () => expect(run(sample())).toBe(0))
 it('兼容 pnpm 透传的首位双横线', () => expect(run(sample(), ['--'])).toBe(0))
+it('独立复判完成与全过分别校验，零通过不能过全过门禁', () => {
+  const s = sample()
+  expect(run(s, ['--require-judge-pass'])).toBe(0)
+  s.independentJudge.passed = 0
+  s.independentJudge.failed = 2
+  expect(run(s)).toBe(0)
+  expect(run(s, ['--require-judge-pass'])).toBe(1)
+})
+it('仅指定全过也会拒绝漏判，无需复判的套件允许零份判卷', () => {
+  const s = sample()
+  s.independentJudge = { rubricRequiredCases: 2, judgedCases: 0, pendingCases: 2, failed: 0, passed: 0, verdictRunIdMatched: false }
+  expect(validateEvalSummary(s, { requireJudgePass: true }).ok).toBe(false)
+  s.independentJudge.rubricRequiredCases = s.independentJudge.pendingCases = 0
+  expect(validateEvalSummary(s, { requireJudgePass: true }).ok).toBe(true)
+})
+it('题量相同也须匹配精确题集指纹', () => {
+  const s = sample()
+  expect(run(s, ['--expected-digest', s.caseIdsDigest])).toBe(0)
+  expect(run(s, ['--expected-digest', 'c'.repeat(64)])).toBe(1)
+})
+it('全套或全档验收拒绝子集重跑，只有显式允许才放行', () => {
+  const s = sample()
+  s.rerun = { isRerun: true, parentRunId: 'original' }
+  expect(run(s)).toBe(1)
+  expect(validateEvalSummary(s, { expectedSuite: 'all' }).ok).toBe(false)
+  expect(validateEvalSummary(s, { expectedTier: 'full' }).ok).toBe(false)
+  expect(run(s, ['--allow-rerun'])).toBe(0)
+  expect(run(s, ['--allow-rerun', '--expected-digest', 'c'.repeat(64)])).toBe(1)
+})
+it('支持冒烟档和可选盲审统计', () => {
+  const s = sample()
+  s.tier = 'smoke'
+  s.manualBlindReview = { status: 'completed', reviewedCount: 2, agreementRate: 0.5, kappa: -0.2 }
+  expect(validateEvalSummary(s, { expectedTier: 'smoke' }).ok).toBe(true)
+  s.manualBlindReview.kappa = 2
+  expect(validateEvalSummary(s).ok).toBe(false)
+})
 const changes: Record<string, (s: EvalRunSummary) => void> = {
   '全部执行失败': s => {
     s.execution = { executed: 2, errorCount: 2, errorsByCode: { EPERM: 2 } }

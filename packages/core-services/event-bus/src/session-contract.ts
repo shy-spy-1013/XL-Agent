@@ -135,5 +135,7 @@ export const SESSION_BRIDGE_EVENT_TYPES = ['session.state'] as const
 
 /** 会话设置值为 { routeId: string | null, updatedAt: number }。 */
 export const ASSISTANT_FALLBACK_MODEL_KEY = 'assistant.fallback_model'
+/** 代看图模型，可填 { provider, model } 或 "provider/model"。 */
+export const ASSISTANT_VISION_FALLBACK_MODEL_KEY = 'assistant.vision_fallback_model'
 export const ASSISTANT_CROSS_PROVIDER_FAILOVER_KEY = 'assistant.cross_provider_failover'
 export const MODEL_FAILOVER_NOTICE_RECORD_TYPE = 'plugin:personal/model-failover'

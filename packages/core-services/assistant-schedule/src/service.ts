@@ -121,6 +121,8 @@ export class AssistantScheduleService {
   private readonly graceMs: number
   private readonly tickIntervalMs: number
   private timer: ReturnType<typeof setInterval> | undefined
+  // 手动扫描时没有定时器，stop 仍要使本轮及其等待中的回调失效。
+  private generation = 0
   private notifiedSnoozes = new Map<string, { scheduleId: string; count: number }>()
   private ticking: Promise<AssistantScheduleTickReport> | undefined
 
@@ -142,16 +144,35 @@ export class AssistantScheduleService {
 
   start(): void {
     if (this.timer !== undefined) return
-    void this.recoverPendingDispatches().then(() => this.timer ? this.tick() : undefined).catch(error => this.options.onError?.(error))
-    this.timer = setInterval(() => {
-      void this.tick().catch((error) => this.options.onError?.(error))
+    const timer = setInterval(() => {
+      if (this.timer === timer) void this.tick().catch(error => this.reportError(error))
     }, this.tickIntervalMs)
-    this.timer.unref?.()
+    this.timer = timer
+    timer.unref?.()
+    void this.recoverPendingDispatches()
+      .then(() => this.timer === timer ? this.tick() : undefined)
+      .catch(error => this.reportError(error))
   }
 
   stop(): void {
+    this.generation++
     if (this.timer !== undefined) clearInterval(this.timer)
     this.timer = undefined
+    this.ticking = undefined
+    // 只退回尚未交给下游的记录。调用已发出时保留原来的对账路径，不能盲目重发。
+    for (const [id, flight] of this.dispatching) {
+      if (flight.submitted) continue
+      this.dispatching.delete(id)
+      try {
+        this.transition(flight.claimed, 'pending_dispatch', flight.claimed.detail ?? undefined)
+      } catch (error) { this.reportError(error) }
+    }
+  }
+
+  private reportError(error: unknown): void {
+    try {
+      void Promise.resolve(this.options.onError?.(error)).catch(() => {})
+    } catch { /* 诊断失败不能中断下一项派发 */ }
   }
 
   // ───────────────────────── 视图 ─────────────────────────
@@ -343,10 +364,10 @@ export class AssistantScheduleService {
     const row = this.require(id)
     const removed = this.retireFiresAndUpdate(row.id, { status: 'deleted', nextAt: null }, this.now())
     try {
-      this.options.onRemoved?.(id)
+      void Promise.resolve(this.options.onRemoved?.(id)).catch(error => this.reportError(error))
     } catch (error) {
       // 删除已提交，跨库解绑失败由日历下次保存时修复。
-      try { this.options.onError?.(error) } catch { /* 错误上报不能撤销删除 */ }
+      this.reportError(error)
     }
     return removed
   }
@@ -411,16 +432,22 @@ export class AssistantScheduleService {
   /** 周期扫描：并发调用合并为同一次。 */
   tick(): Promise<AssistantScheduleTickReport> {
     if (this.ticking !== undefined) return this.ticking
-    this.ticking = this.runTick().finally(() => {
-      this.ticking = undefined
+    // 提醒回调可能在第一次 await 之前再次申请扫描。先登记共享结果，再同步认领到期项。
+    let publish!: (result: Promise<AssistantScheduleTickReport>) => void
+    const pending = new Promise<AssistantScheduleTickReport>(resolve => { publish = resolve }).finally(() => {
+      if (this.ticking === pending) this.ticking = undefined
     })
-    return this.ticking
+    this.ticking = pending
+    publish(this.runTick())
+    return pending
   }
 
   private async runTick(): Promise<AssistantScheduleTickReport> {
+    const generation = this.generation
     const now = this.now()
     const report: AssistantScheduleTickReport = { at: now, fired: [], skipped: [], failed: [] }
     for (const due of listDueAssistantSchedules(this.store, now)) {
+      if (generation !== this.generation) return report
       try {
         const outcome = this.claimDue(due, now)
         if (outcome === undefined) continue
@@ -430,25 +457,33 @@ export class AssistantScheduleService {
         }
         report.fired.push(due.id)
         if (due.kind === 'ai_task') await this.dispatchFire(due.id, outcome.fire)
+        if (generation !== this.generation) return report
         this.notifyFired(due.id, outcome.fire.id)
       } catch (error) {
         report.failed.push({ scheduleId: due.id, reason: error instanceof Error ? error.message : String(error) })
-        this.options.onError?.(error)
+        this.reportError(error)
       }
     }
     // 进程内避免每 15 秒重复回调。重启后由通知账本的唯一键裁决。
-    if (this.options.onFired !== undefined) {
+    if (this.options.onFired !== undefined && generation === this.generation) {
       const notified = new Map<string, { scheduleId: string; count: number }>()
       for (const fire of listDueSnoozedFires(this.store, now)) {
-        if (this.notifiedSnoozes.get(fire.id)?.count !== fire.snoozeCount) {
+        const prior = this.notifiedSnoozes.get(fire.id)
+        if (prior?.count === fire.snoozeCount) {
+          notified.set(fire.id, prior)
+        } else if (generation === this.generation) {
           try {
-            this.options.onFired({ schedule: this.get(fire.scheduleId), fire })
+            const event = { scheduleId: fire.scheduleId, count: fire.snoozeCount }
+            const pending = this.options.onFired({ schedule: this.get(fire.scheduleId), fire })
+            notified.set(fire.id, event)
+            void Promise.resolve(pending).catch(error => {
+              if (this.notifiedSnoozes.get(fire.id) === event) this.notifiedSnoozes.delete(fire.id)
+              this.reportError(error)
+            })
           } catch (error) {
-            this.options.onError?.(error)
-            continue
+            this.reportError(error)
           }
         }
-        notified.set(fire.id, { scheduleId: fire.scheduleId, count: fire.snoozeCount })
       }
       this.notifiedSnoozes = notified
     }
@@ -489,7 +524,7 @@ export class AssistantScheduleService {
     })
   }
 
-  private readonly dispatching = new Set<string>()
+  private readonly dispatching = new Map<string, { claimed: AssistantScheduleFireRow; submitted: boolean }>()
 
   private transition(fire: AssistantScheduleFireRow, status: AssistantFireStatus, detail?: string) {
     return withAssistantScheduleTransaction(this.store, () => {
@@ -512,11 +547,13 @@ export class AssistantScheduleService {
 
   private async dispatchFire(scheduleId: string, fire: AssistantScheduleFireRow, recovering = false): Promise<void> {
     if (fire.status !== 'pending_dispatch' || !this.transition(fire, 'dispatching', fire.detail ?? undefined)) return
-    this.dispatching.add(fire.id)
     const claimed = { ...fire, status: 'dispatching' }
+    const flight = { claimed, submitted: false }
+    this.dispatching.set(fire.id, flight)
     const inputId = `assistant-schedule:${fire.id}`
     try {
       const sessionId = await this.ensureResultSession(scheduleId)
+      if (this.dispatching.get(fire.id) !== flight) return
       if (this.options.deliverAiTask === undefined) {
         throw new AssistantScheduleError('当前环境不能执行 AI 任务', 'unavailable')
       }
@@ -525,6 +562,7 @@ export class AssistantScheduleService {
         this.transition(claimed, 'skipped', row.status)
         return
       }
+      flight.submitted = true
       const result = await this.options.deliverAiTask({
         sessionId, inputId,
         text: `【定时任务 · ${row.title}】${row.body}\n\n（这是用户事先设定、到点自动发出的任务，请直接完成并给出结果。）`,
@@ -533,13 +571,14 @@ export class AssistantScheduleService {
       if (result && result.status !== 'enqueued') this.transition(claimed, result.status, result.detail)
       else this.transition(claimed, 'enqueued', result ? result.taskId : undefined)
     } catch (error) {
+      if (this.dispatching.get(fire.id) !== flight) return
       const reason = error instanceof Error ? error.message : String(error)
       const uncertain = (error as { uncertain?: boolean } | null)?.uncertain ||
         /timeout|timed out|ECONNRESET|ETIMEDOUT|AbortError|超时|不确定|回执不明/iu.test(String(error))
       this.transition(claimed, uncertain ? 'reconcile_required' : 'failed', reason)
       throw error
     } finally {
-      this.dispatching.delete(fire.id)
+      if (this.dispatching.get(fire.id) === flight) this.dispatching.delete(fire.id)
     }
   }
 
@@ -558,10 +597,12 @@ export class AssistantScheduleService {
   }
 
   async recoverPendingDispatches() {
+    const generation = this.generation
     const fires = listPendingDispatchFires(this.store)
     // 回写之前退出的任务也要核对，绝不重发已入队记录。
     if (this.options.inspectDispatch) fires.push(...listEnqueuedFires(this.store))
     for (const fire of fires) {
+      if (generation !== this.generation) return
       if (this.dispatching.has(fire.id)) continue
       const inputId = `assistant-schedule:${fire.id}`
       let inspected: DispatchInspection
@@ -570,6 +611,7 @@ export class AssistantScheduleService {
       } catch {
         inspected = { state: 'unknown' }
       }
+      if (generation !== this.generation) return
       if ('taskId' in inspected) {
         const status = inspected.state === 'running' ? 'enqueued' : inspected.state
         if (status !== fire.status) this.transition(fire, status, status === 'enqueued' ? inspected.taskId : inspected.detail ?? inspected.taskId)
@@ -584,7 +626,7 @@ export class AssistantScheduleService {
         try {
           await this.dispatchFire(row.id, fire, true)
         } catch (error) {
-          this.options.onError?.(error)
+          this.reportError(error)
         }
       }
     }
@@ -594,9 +636,12 @@ export class AssistantScheduleService {
     if (this.options.onFired === undefined) return
     try {
       const fire = getAssistantScheduleFire(this.store, fireId)
-      if (fire !== undefined) this.options.onFired({ schedule: this.get(scheduleId), fire })
+      if (fire !== undefined) {
+        void Promise.resolve(this.options.onFired({ schedule: this.get(scheduleId), fire }))
+          .catch(error => this.reportError(error))
+      }
     } catch (error) {
-      this.options.onError?.(error)
+      this.reportError(error)
     }
   }
 

@@ -145,7 +145,27 @@ export function buildProjectCompactionPrompt(input: { mode: 'first' | 'update'; 
  * 返回缺失的章节标题（空数组 = 结构合法）。
  */
 export function missingTemplateHeadings(text: string): string[] {
-  const missing = COMPACT_REQUIRED_HEADINGS.filter((heading) => !text.includes(heading))
-  if (text.trim().length === 0 && missing.length === 0) return [...COMPACT_REQUIRED_HEADINGS]
-  return missing
+  const seen = new Set<string>()
+  let fence = ''
+  let hasBody = false
+  for (const line of text.split(/\r\n?|\n/u)) {
+    // 示例代码和正文里提到的标题都不能代替实际章节。
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line)
+    if (fence) {
+      if (marker?.[1].startsWith(fence) && !marker[2].trim()) fence = ''
+      continue
+    }
+    if (marker) {
+      fence = marker[1]
+      continue
+    }
+    const heading = /^ {0,3}##[ \t]+(.+)$/u.exec(line)
+    if (heading) {
+      const name = '## ' + heading[1].trimEnd().replace(/[ \t]+#+$/u, '')
+      if (COMPACT_REQUIRED_HEADINGS.some(required => required === name)) seen.add(name)
+    } else if (seen.size && line.trim() && !/^\s*#{1,6}(?:\s|$)/u.test(line)) {
+      hasBody = true
+    }
+  }
+  return COMPACT_REQUIRED_HEADINGS.filter(heading => !hasBody || !seen.has(heading))
 }

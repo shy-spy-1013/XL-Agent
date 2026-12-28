@@ -1,4 +1,5 @@
 import { readVisionTranscriptCache, writeVisionTranscriptCache } from './cache.ts'
+import { PendingReads } from './pending-reads.ts'
 import {
   IMAGE_TRANSCRIPTION_CLOSE,
   IMAGE_TRANSCRIPTION_OPEN_PREFIX,
@@ -241,6 +242,7 @@ export interface FlashVisionProxyOptions {
 }
 
 export class FlashVisionProxyService {
+  private readonly pending = new PendingReads<string>()
   private readonly cacheDir: string
   private readonly isAvailableFn: () => Promise<boolean> | boolean
   private readonly transcribeImageFn: FlashVisionProxyOptions['transcribeImage']
@@ -260,6 +262,21 @@ export class FlashVisionProxyService {
     } catch {
       return false
     }
+  }
+
+  private async transcript(input: Parameters<FlashVisionProxyOptions['transcribeImage']>[0]): Promise<string> {
+    const { attachment: { attachmentId }, signal } = input
+    const cached = await readVisionTranscriptCache(this.cacheDir, attachmentId)
+    signal?.throwIfAborted()
+    if (cached) return cached.text
+    const text = (await this.transcribeImageFn(input)).trim()
+    signal?.throwIfAborted()
+    if (text) {
+      await writeVisionTranscriptCache(this.cacheDir, {
+        schemaVersion: 1, attachmentId, model: 'deepseek/deepseek-flash', text, createdAt: this.now(),
+      }).catch(() => undefined)
+    }
+    return text
   }
 
   private markAnnouncedForTurn(turnScope: string, attachmentId: string): boolean {
@@ -344,37 +361,16 @@ export class FlashVisionProxyService {
         const memoKey = `${att.attachmentId}\u0000${sourceLabel}`
         let resolved = memoInCall.get(memoKey)
         if (resolved === undefined) {
-          if (!available) {
-            resolved = { ok: false, text: formatUnavailableImageFallbackBlock(sourceLabel) }
-          } else {
-            const cached = await readVisionTranscriptCache(this.cacheDir, att.attachmentId)
-            if (cached !== undefined) {
-              resolved = { ok: true, text: formatTranscribedImageBlock(sourceLabel, cached.text) }
-            } else {
-              try {
-                const rawTranscript = (await this.transcribeImageFn({
-                  attachment: att,
-                  sourceLabel,
-                  sessionId: input.sessionId,
-                  ...(input.signal === undefined ? {} : { signal: input.signal }),
-                })).trim()
-                if (rawTranscript.length === 0) {
-                  resolved = { ok: false, text: formatUnavailableImageFallbackBlock(sourceLabel) }
-                } else {
-                  await writeVisionTranscriptCache(this.cacheDir, {
-                    schemaVersion: 1,
-                    attachmentId: att.attachmentId,
-                    model: 'deepseek/deepseek-flash',
-                    text: rawTranscript,
-                    createdAt: this.now(),
-                  }).catch(() => undefined)
-                  resolved = { ok: true, text: formatTranscribedImageBlock(sourceLabel, rawTranscript) }
-                }
-              } catch {
-                resolved = { ok: false, text: formatUnavailableImageFallbackBlock(sourceLabel) }
-              }
-            }
-          }
+          const key = JSON.stringify([input.sessionId, input.turnKey, att.attachmentId, sourceLabel])
+          const transcript = available && !input.signal?.aborted
+            ? await this.pending.run(key, () => this.transcript({
+              attachment: att, sourceLabel, sessionId: input.sessionId,
+              ...(input.signal === undefined ? {} : { signal: input.signal }),
+            }), input.signal).catch(() => '')
+            : ''
+          resolved = transcript && !input.signal?.aborted
+            ? { ok: true, text: formatTranscribedImageBlock(sourceLabel, transcript) }
+            : { ok: false, text: formatUnavailableImageFallbackBlock(sourceLabel) }
           memoInCall.set(memoKey, resolved)
         }
 

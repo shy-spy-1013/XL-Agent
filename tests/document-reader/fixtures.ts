@@ -350,7 +350,7 @@ export function makeDocxBuffer(input: {
 export async function makeXlsxBuffer(
   sheets: ReadonlyArray<{
     name: string
-    rows: ReadonlyArray<ReadonlyArray<string | number | { formula: string; result: string | number }>>
+    rows: ReadonlyArray<ReadonlyArray<string | number | { formula: string; result?: string | number | boolean }>>
   }>,
 ): Promise<Buffer> {
   const wb = new ExcelJS.Workbook()

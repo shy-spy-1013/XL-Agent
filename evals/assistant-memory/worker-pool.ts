@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -15,6 +16,8 @@ export interface WorkerPoolOptions {
   readonly cliScriptPath: string
   readonly cases: readonly EvalCase[]
   readonly concurrency: number
+  /** 每次尝试的硬超时。默认按用例重量选择。 */
+  readonly attemptTimeoutMs?: number
   readonly stubMode: boolean
   readonly providerId: string
   readonly modelId: string
@@ -50,14 +53,30 @@ export function buildHeavyFirstSchedule(cases: readonly EvalCase[]): ScheduledEv
     .sort((a, b) => b.weight - a.weight || a.index - b.index)
 }
 
-function prefixKey(item: EvalCase): string {
-  return JSON.stringify([
-    beijingDateOf(item.nowMs),
-    item.seedEmail !== undefined && item.seedEmail.connectedInitially !== false,
-    item.seedDrive !== undefined && item.seedDrive.connectedInitially !== false,
-    item.seedAce3 ?? '', item.seedAce4 ?? '',
-    item.seedMemories.slice(0, 10).map(seed => seed.key),
-  ])
+// 对象属性顺序无关，记忆和历史的展示顺序有关。
+function stableDigest(value: unknown): string {
+  const canonical = JSON.stringify(value, (_key, row) => {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return row
+    return Object.fromEntries(Object.keys(row).sort().map(key => [key, row[key]]))
+  })
+  return createHash('sha256').update(canonical).digest('hex')
+}
+
+export function prefixKey(item: EvalCase): string {
+  return stableDigest(Object.fromEntries(Object.entries(item).filter(([name]) =>
+    /^(seed|system|extra|now|enable|compaction|material|prompt|model|provider)/iu.test(name))))
+}
+
+// 同样大小的独立桶，优先相邻派发首屏相同的题。主提示只展示北京日期、已连接服务和
+// 唯一记忆（同 key 对应同一持久化 id）。此处仅影响排序，不参与合桶或预热。
+function promptAffinity(item: EvalCase): string {
+  return prefixKey({
+    ...item,
+    nowMs: Date.parse(beijingDateOf(item.nowMs)),
+    seedEmail: item.seedEmail?.connectedInitially === false ? undefined : item.seedEmail,
+    seedDrive: item.seedDrive?.connectedInitially === false ? undefined : item.seedDrive,
+    seedMemories: [...new Map(item.seedMemories.map(seed => [seed.key, seed])).values()],
+  })
 }
 
 export function buildCacheFriendlySchedule(cases: readonly EvalCase[]): ScheduledEvalCase[] {
@@ -68,9 +87,20 @@ export function buildCacheFriendlySchedule(cases: readonly EvalCase[]): Schedule
     bucket.push({ index, item, weight: estimateCaseDispatchWeight(item) })
     buckets.set(key, bucket)
   }
-  return [...buckets.values()]
-    .sort((a, b) => b.length - a.length)
-    .flatMap(bucket => bucket.sort((a, b) => b.weight - a.weight || a.index - b.index))
+  const neighbors = new Map<string, number>()
+  const ordered = [...buckets.values()].map(bucket => {
+    bucket.sort((a, b) => b.weight - a.weight || a.index - b.index)
+    const affinity = promptAffinity(bucket[0]!.item)
+    neighbors.set(affinity, (neighbors.get(affinity) ?? 0) + bucket.length)
+    return { bucket, affinity }
+  })
+  const rank = new Map<string, number>()
+  for (const { affinity } of ordered) if (!rank.has(affinity)) rank.set(affinity, rank.size)
+  return ordered.sort((a, b) => b.bucket.length - a.bucket.length
+    || neighbors.get(b.affinity)! - neighbors.get(a.affinity)!
+    || rank.get(a.affinity)! - rank.get(b.affinity)!
+    || b.bucket[0]!.weight - a.bucket[0]!.weight)
+    .flatMap(({ bucket }) => bucket)
 }
 
 export function isRateLimitErrorMessage(msg: string | undefined): boolean {
@@ -132,6 +162,20 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+const separateProcessGroup = process.platform !== 'win32'
+
+function killWorker(child: ChildProcess): void {
+  const pid = child.pid
+  if (!pid || pid <= 1 || pid === process.pid) return
+  try {
+    // 只对本池以 detached 创建的独立组发送信号，绝不使用调用者所在进程组。
+    if (separateProcessGroup) process.kill(-pid, 'SIGKILL')
+    else child.kill('SIGKILL')
+  } catch {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+  }
+}
+
 function runWorkerAttempt(input: {
   cliScriptPath: string
   item: EvalCase
@@ -141,10 +185,11 @@ function runWorkerAttempt(input: {
   modelId: string
   materialRetentionTurns?: number
   compactionSoftTokens?: number
+  attemptTimeoutMs?: number
   activeChildren: Set<ChildProcess>
 }): Promise<EvalCaseResult> {
   const { item, outFile } = input
-  const timeoutMs = item.tags.includes('heavy') ? 390_000 : 210_000
+  const timeoutMs = input.attemptTimeoutMs ?? (item.tags.includes('heavy') ? 390_000 : 210_000)
   const childArgs = [
     ...process.execArgv,
     input.cliScriptPath,
@@ -161,21 +206,19 @@ function runWorkerAttempt(input: {
     let stderrTail = ''
     let timedOut = false
     let settled = false
-    let killTimer: ReturnType<typeof setTimeout> | undefined
+    const attemptDir = mkdtempSync(outFile + '.tmp-')
 
     const child = spawn(process.execPath, childArgs, {
       cwd: process.cwd(),
-      env: process.env,
+      detached: separateProcessGroup,
+      env: { ...process.env, TMPDIR: attemptDir, TEMP: attemptDir, TMP: attemptDir },
       stdio: ['ignore', 'ignore', 'pipe'],
     })
     input.activeChildren.add(child)
 
     const timeoutTimer = setTimeout(() => {
       timedOut = true
-      child.kill('SIGTERM')
-      killTimer = setTimeout(() => {
-        try { child.kill('SIGKILL') } catch { /* already exited */ }
-      }, 3_000)
+      killWorker(child)
     }, timeoutMs)
 
     child.stderr?.on('data', (chunk: Buffer | string) => {
@@ -189,7 +232,8 @@ function runWorkerAttempt(input: {
       if (settled) return
       settled = true
       clearTimeout(timeoutTimer)
-      if (killTimer !== undefined) clearTimeout(killTimer)
+      // SIGKILL 不运行子进程 finally。每次重试单独持有目录，父进程按所有权回收。
+      try { rmSync(attemptDir, { recursive: true, force: true, maxRetries: 3 }) } catch { /* 池退出时重试 */ }
       input.activeChildren.delete(child)
 
       let parsed: EvalCaseResult | undefined
@@ -202,7 +246,7 @@ function runWorkerAttempt(input: {
         try { unlinkSync(outFile) } catch { /* ignore cleanup error */ }
       }
 
-      if (parsed !== undefined && spawnErr === undefined) {
+      if (!timedOut && parsed !== undefined && spawnErr === undefined) {
         resolve(parsed)
         return
       }
@@ -226,8 +270,8 @@ export async function runCasesInWorkerPool(options: WorkerPoolOptions): Promise<
   if (cases.length === 0) return []
 
   const workerCount = Math.max(1, Math.min(Math.trunc(options.concurrency), cases.length))
-  const tempDir = mkdtempSync(join(tmpdir(), 'xiaoling-eval-pool-'))
   const queue = buildCacheFriendlySchedule(cases)
+  const tempDir = mkdtempSync(join(tmpdir(), 'xiaoling-eval-pool-'))
   const results = new Array<EvalCaseResult>(cases.length)
   const activeChildren = new Set<ChildProcess>()
   let cursor = 0
@@ -237,11 +281,12 @@ export async function runCasesInWorkerPool(options: WorkerPoolOptions): Promise<
   let aborted = false
 
   const terminateChildrenAndCleanup = () => {
+    if (aborted) return
     aborted = true
     for (const child of activeChildren) {
-      try { child.kill('SIGTERM') } catch { /* already exited */ }
+      killWorker(child)
     }
-    try { rmSync(tempDir, { recursive: true, force: true }) } catch { /* ignore */ }
+    try { rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 }) } catch { /* 尽力清理 */ }
   }
 
   const onSigInt = () => {
@@ -252,6 +297,7 @@ export async function runCasesInWorkerPool(options: WorkerPoolOptions): Promise<
     terminateChildrenAndCleanup()
     process.exit(143)
   }
+  process.once('exit', terminateChildrenAndCleanup)
   process.once('SIGINT', onSigInt)
   process.once('SIGTERM', onSigTerm)
 
@@ -265,12 +311,13 @@ export async function runCasesInWorkerPool(options: WorkerPoolOptions): Promise<
     const attempt = () => runWorkerAttempt({
       cliScriptPath: options.cliScriptPath,
       item: next.item,
-      outFile: join(tempDir, `${next.item.id}-${++attemptSeq}.json`),
+      outFile: join(tempDir, `attempt-${++attemptSeq}.json`),
       stubMode: options.stubMode,
       providerId: options.providerId,
       modelId: options.modelId,
       materialRetentionTurns: options.materialRetentionTurns,
       compactionSoftTokens: options.compactionSoftTokens,
+      attemptTimeoutMs: options.attemptTimeoutMs,
       activeChildren,
     })
     let res = await attempt()
@@ -310,6 +357,7 @@ export async function runCasesInWorkerPool(options: WorkerPoolOptions): Promise<
     const workers = Array.from({ length: workerCount }, () => runWorkerLoop())
     await Promise.all(workers)
   } finally {
+    process.removeListener('exit', terminateChildrenAndCleanup)
     process.removeListener('SIGINT', onSigInt)
     process.removeListener('SIGTERM', onSigTerm)
     terminateChildrenAndCleanup()

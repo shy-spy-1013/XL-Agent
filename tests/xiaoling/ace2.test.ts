@@ -446,33 +446,31 @@ it('筛选无新闻时仅近况返回早安，结构化事项仍交写作模型'
   expect(adapter.calls[2]!.tools).toEqual([])
 }, 15000)
 
-it('晨报提议提醒只在主对话追加待确认卡，不挂起任务，继续输出正文', async () => {
+it('默认晨报能查公开天气，拒绝创建提醒，不弹确认卡并正常输出正文', async () => {
   const { app, sessionId } = await setup()
   app.assistantDaily.createTodo({ title: '提交报销材料', priority: 'high' })
-  const report = '早上好，今天记得提交报销材料。'
-  const adapter = new ScriptedAdapter([
+  const lookup = vi.fn(async () => new Response('<a class="result__a" href="https://example.org/weather">今日有阵雨</a>'))
+  vi.spyOn(app.assistant, 'getFetch').mockReturnValue(lookup)
+  const report = '早上好，出门带伞，今天记得提交报销材料。'
+  const { run, adapter } = briefingHarness(app, sessionId, new ScriptedAdapter([
+    { kind: 'tool-calls', calls: [{ id: 'w1', name: 'web_search', args: { query: '今日天气' } }] },
     { kind: 'tool-calls', calls: [{ id: 'r1', name: 'create_reminder', args: { content: '提交报销材料', inMinutes: 30 } }] },
     { kind: 'text', text: report },
-  ])
-  const ctx = app.ctx as { llm: { registerAdapter(ids: string[], adapter: ScriptedAdapter): void } }
-  ctx.llm.registerAdapter(['stub'], adapter)
-  vi.spyOn(app.runtime, 'effectiveSessionModel').mockReturnValue({ provider: 'stub', model: 'stub-model' })
+  ]))
   const pause = vi.spyOn(app.assistantTasks, 'pauseForApproval')
   const propose = vi.spyOn(app.assistantConnectors, 'proposeLocalAction')
-  const task = app.assistantTasks.dispatch({ source: 'schedule', sourceSessionId: sessionId, title: '定时 · 每日晨报',
-    sourceSessionTitle: '测试', goal: defaultBriefing, sourceTurn: null })
+  const register = vi.spyOn(app.assistant, 'registerBackgroundTaskWorker')
 
-  await vi.waitFor(() => expect(app.assistantConnectors.bootstrap().pendingApprovals).toHaveLength(1), { timeout: 5000 })
-  const [ticket] = app.assistantConnectors.bootstrap().pendingApprovals
-  expect(ticket).toMatchObject({ kind: 'local_action', localAction: { actionType: 'reminder_add' },
-    sessionId, taskId: null, taskAttempt: null, status: 'pending' })
-  expect(propose).toHaveBeenCalledExactlyOnceWith({ sessionId, plan: expect.any(Object), signal: expect.any(AbortSignal) })
-  await vi.waitFor(() => expect(app.assistantTasks.get(task.id)).toMatchObject({ status: 'done', fullReport: report }), { timeout: 5000 })
+  expect(await run()).toBe(report)
+  expect(register.mock.calls[0]?.[1]).toMatchObject({ readOnlyFinish: true, goal: '今日晨报。只读汇总。' })
+  expect(adapter.calls[0]?.tools?.map(t => t.name).sort()).toEqual(['web_fetch', 'web_search'])
+  expect(lookup).toHaveBeenCalledOnce()
+  expect(JSON.stringify(adapter.calls[1]?.messages)).toContain('今日有阵雨')
+  expect(propose).not.toHaveBeenCalled()
   expect(pause).not.toHaveBeenCalled()
-  expect(JSON.stringify(adapter.calls[0]?.messages)).toContain('若指令明确要求只读汇总，则不调用 create_reminder。')
-  expect(JSON.stringify(adapter.calls[1]?.messages)).toContain('请继续完成并输出完整晨报正文')
+  expect(app.assistantConnectors.bootstrap().pendingApprovals).toHaveLength(0)
   const cards = app.store.readEvents(sessionId).filter(e => String(e.type) === ASSISTANT_APPROVAL_RECORD_TYPE)
-  expect(cards).toMatchObject([{ data: { id: ticket!.id, status: 'pending' } }])
+  expect(cards).toHaveLength(0)
   expect(app.assistantSchedule.list()).toHaveLength(0)
 }, 15000)
 
@@ -668,7 +666,7 @@ it('实际装配的追踪只检索已批准词，模型无工具，静默不发�
   await vi.waitFor(() => expect(adapter.calls.length).toBeGreaterThanOrEqual(3), { timeout: 5000 })
   expect(JSON.stringify(adapter.calls[2]?.messages)).toContain('自然口语晨报')
   expect(JSON.stringify(adapter.calls[2]?.messages)).toContain('签收车票')
-  expect(adapter.calls[2]!.tools?.map(t => t.name).sort()).toEqual(['create_reminder','web_fetch','web_search'])
+  expect(adapter.calls[2]!.tools?.map(t => t.name).sort()).toEqual(['web_fetch', 'web_search'])
 }, 15000)
 
 it('Android 分享仅暂存表单，重定向首页，过期缓存恢复时清理', async () => {

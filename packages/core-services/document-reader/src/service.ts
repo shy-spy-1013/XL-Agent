@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { PendingReads } from './pending-reads.ts'
 import {
   readImagesCache,
   readParsedCache,
@@ -7,6 +8,7 @@ import {
   type ParsedDocumentImagesCache,
 } from './cache.ts'
 import {
+  classifyFileExtension,
   DEFAULT_PARSE_TIMEOUT_MS,
   MAX_IMAGES_PER_PDF_PAGE,
   MAX_ZIP_ENTRIES,
@@ -90,6 +92,7 @@ async function collectStreamBytes(stream: AsyncIterable<Uint8Array>): Promise<Ui
 }
 
 export class DocumentReaderService {
+  private readonly pending = new PendingReads<ParsedDocument>()
   private readonly attachments: AttachmentFileStorageSeam
   private readonly cacheDir: string
   private readonly timeoutMs: number
@@ -141,37 +144,38 @@ export class DocumentReaderService {
     readonly bytes: Uint8Array
   }): Promise<ParsedDocument> {
     // 1. 上传前先做「大小 + 后缀 + 文件头」校验，非法文件绝不落盘。
-    validateFileTypeAndMagic(input.name, input.bytes, {
+    const { kind } = validateFileTypeAndMagic(input.name, input.bytes, {
       ...(this.maxFileBytes === undefined ? {} : { maxBytes: this.maxFileBytes }),
     })
 
-    // 2. 先检查缓存是否已存在（内容寻址），避免重复解析；同时通过 dsh-attachment 持久化原文件。
-    const preDigest = `sha256:${createHash('sha256').update(input.bytes).digest('hex')}`
+    // 2. 每次上传分别登记原件，只有后续读取和解析可以合并。
     const ref = await this.attachments.saveFile({
       data: input.bytes,
       name: input.name,
     })
+    const attachmentId = ref.attachmentId || `sha256:${createHash('sha256').update(input.bytes).digest('hex')}`
+    const key = JSON.stringify(['upload', attachmentId, ref.name, kind, input.bytes.byteLength])
+    return this.pending.run(key, () => this.parseUpload(attachmentId, ref.name, kind, input.bytes))
+  }
 
-    const cached = await readParsedCache(this.cacheDir, ref.attachmentId || preDigest)
-    if (cached !== undefined) {
-      return cached.name === ref.name ? cached : { ...cached, name: ref.name }
+  private async parseUpload(attachmentId: string, name: string, kind: DocumentKind, bytes: Uint8Array): Promise<ParsedDocument> {
+    const cached = await readParsedCache(this.cacheDir, attachmentId)
+    // 同一组字节既可能按 Office 文档打开，也可能按压缩包打开。
+    if (cached?.kind === kind && cached.bytes === bytes.byteLength) {
+      return cached.name === name ? cached : { ...cached, name }
     }
 
     // 3. 在 Worker 线程中解析（仅分类、绝不全量出图，带 30s 墙钟超时护栏）。
     let doc: ParsedDocument
     try {
-      doc = await this.invokeWorkerParse({
-        attachmentId: ref.attachmentId,
-        name: ref.name,
-        bytes: input.bytes,
-      })
+      doc = await this.invokeWorkerParse({ attachmentId, name, bytes })
     } catch (error) {
       if (error instanceof DocumentReadError) throw error
       const detail = error instanceof Error ? error.message : String(error)
       throw new DocumentReadError(
         'PARSE_FAILED',
         '文件读取失败，请确认文件完整后重试',
-        `${shortDigest(ref.attachmentId)}: ${detail}`,
+        `${shortDigest(attachmentId)}: ${detail}`,
         { cause: error },
       )
     }
@@ -190,8 +194,14 @@ export class DocumentReaderService {
     readonly name: string
     readonly bytes: number
   }): Promise<ParsedDocument> {
+    const key = JSON.stringify(['read', ref.attachmentId, ref.name, ref.bytes])
+    return this.pending.run(key, () => this.readOrRebuild(ref))
+  }
+
+  private async readOrRebuild(ref: { attachmentId: string; name: string; bytes: number }): Promise<ParsedDocument> {
     const cached = await readParsedCache(this.cacheDir, ref.attachmentId)
-    if (cached !== undefined) {
+    const format = classifyFileExtension(ref.name)
+    if (format.supported && cached?.kind === format.kind && cached.bytes === ref.bytes) {
       return cached.name === ref.name ? cached : { ...cached, name: ref.name }
     }
 

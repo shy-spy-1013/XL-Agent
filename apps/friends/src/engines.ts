@@ -2,6 +2,8 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { waitForStartupLogin } from '@personal/web-auth/startup'
 import { FRIEND_MODE_ENV, FRIEND_NAME_ENV, FRIEND_QUOTA_FILE, type FriendStatusResponse } from '@personal/friend-mode/contract'
 
 
@@ -41,8 +43,6 @@ interface EngineEntry {
   displayName: string
 }
 
-const TOKEN_URL = /http:\/\/127\.0\.0\.1:(\d+)\/\?token=([A-Za-z0-9_\-.~%]+)/u
-
 export function friendHome(dataDir: string, friendId: string): string {
   return join(dataDir, 'users', friendId, 'home')
 }
@@ -54,8 +54,12 @@ export function writeQuotaFile(dataDir: string, friendId: string, limits: { capC
   writeFileSync(join(engineDir, FRIEND_QUOTA_FILE), JSON.stringify({ capCny: limits.capCny, capTurns: limits.capTurns }), { mode: 0o600 })
 }
 
-function maskTokens(text: string): string {
-  return text.replace(/token=[^\s&]+/gu, 'token=***')
+function redactFriendLog(line: string): string {
+  return line
+    .replace(/cookie\s*:.*$/iu, 'Cookie: ***')
+    .replace(/token\s*=\s*[^\s&]+/giu, 'token=***')
+    .replace(/\bBearer\s+\S+/giu, 'Bearer ***')
+    .replace(/\b(sk|pk)-[^\s&]+/giu, '$1-***')
 }
 
 export class EngineManager {
@@ -111,6 +115,7 @@ export class EngineManager {
       // 额外环境变量不能覆盖账号目录和朋友身份。
       HOME: home,
       XIAOLING_HOME: engineDir,
+      LOCAL_STARTUP_LOGIN: 'browser',
       [FRIEND_MODE_ENV]: '1',
       XIAOLING_CAPTURE_ACCOUNT: entry.friendId,
       [FRIEND_NAME_ENV]: entry.displayName,
@@ -120,57 +125,57 @@ export class EngineManager {
       // 工作目录放朋友自己的 HOME：引擎按工作目录读 .env，不能读到主人项目目录里的配置。
       cwd: home,
       env,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     })
     entry.child = child
-    let stdout = ''
+    // 先拼完整行再过滤和脱敏，避免凭据跨数据块或夹带相邻日志。
+    if (child.stderr) {
+      const diagnostics = createInterface({ input: child.stderr, crlfDelay: Infinity })
+      diagnostics.on('line', line => {
+        if (entry.child !== child || !entry.wanted || !line.startsWith('friend-mode:')) return
+        this.options.log?.(`friends[${entry.friendId.slice(0, 8)}]: ${redactFriendLog(line)}`)
+      })
+    }
     const timeoutMs = this.options.startTimeoutMs ?? 60_000
-    return new Promise<void>((resolve, reject) => {
-      let settled = false
-      const fail = (reason: string): void => {
-        if (settled) return
-        settled = true
-        entry.state = 'failed'
-        this.options.log?.(`friends: 引擎启动失败（${entry.friendId}）：${maskTokens(reason)}`)
-        reject(new Error(reason))
+    const current = () => entry.child === child && entry.wanted && child.exitCode === null && child.signalCode === null
+    child.once('close', (code) => {
+      if (entry.child !== child) return
+      entry.child = null
+      entry.cookie = null
+      if (entry.state !== 'failed') entry.state = 'stopped'
+      if (entry.wanted) {
+        const delay = Math.min(30_000, 1000 * 2 ** Math.min(entry.restarts, 5))
+        entry.restarts += 1
+        this.options.log?.(`friends: 引擎退出（${entry.friendId.slice(0, 8)}，code ${String(code)}），${String(delay)}ms 后重启`)
+        setTimeout(() => {
+          if (entry.wanted && entry.child === null) entry.ready = this.start(entry).catch(() => undefined)
+        }, delay).unref()
       }
-      const timer = setTimeout(() => fail('启动超时'), timeoutMs)
-      child.stdout?.on('data', (chunk: Buffer) => {
-        if (settled) return
-        stdout = (stdout + chunk.toString('utf8')).slice(-8192)
-        const match = TOKEN_URL.exec(stdout)
-        const token = match?.[2]
-        // 只认本引擎自己端口的登录链接（防输出里混入别的地址）。
-        if (token === undefined || Number(match?.[1]) !== entry.port) return
-        clearTimeout(timer)
-        void this.login(entry.port, token).then((cookie) => {
-          if (settled) return
-          settled = true
-          entry.cookie = cookie
-          entry.state = 'ready'
-          entry.restarts = 0
-          resolve()
-        }, (error: unknown) => fail(error instanceof Error ? error.message : String(error)))
-      })
-      child.stderr?.on('data', (chunk: Buffer) => {
-        const text = maskTokens(chunk.toString('utf8')).trim()
-        if (text.includes('friend-mode:')) this.options.log?.(`friends[${entry.friendId.slice(0, 8)}]: ${text}`)
-      })
-      child.once('exit', (code) => {
-        clearTimeout(timer)
-        entry.child = null
-        entry.cookie = null
-        if (!settled) fail(`引擎进程退出（code ${String(code)}）`)
-        if (entry.state !== 'failed') entry.state = 'stopped'
-        if (entry.wanted) {
-          const delay = Math.min(30_000, 1000 * 2 ** Math.min(entry.restarts, 5))
-          entry.restarts += 1
-          this.options.log?.(`friends: 引擎退出（${entry.friendId.slice(0, 8)}，code ${String(code)}），${String(delay)}ms 后重启`)
-          setTimeout(() => {
-            if (entry.wanted && entry.child === null) entry.ready = this.start(entry).catch(() => undefined)
-          }, delay).unref()
-        }
-      })
+    })
+    return waitForStartupLogin(child, 'browser', timeoutMs, entry.port).then(async (login) => {
+      const token = new URL(login.url).searchParams.get('token')
+      if (!current() || login.passcode || !token) throw new Error('引擎未提供临时登录入口')
+      const cookie = await this.login(entry.port, token)
+      // 退出、停用或重启后，旧请求不得给新进程写入 Cookie。
+      if (!current()) throw new Error('引擎已停止')
+      entry.cookie = cookie
+      entry.state = 'ready'
+      entry.restarts = 0
+    }).catch(() => {
+      if (current()) {
+        entry.state = 'failed'
+        child.kill('SIGTERM')
+        const force = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+        }, 5000)
+        force.unref()
+        child.once('close', () => clearTimeout(force))
+      }
+      const reason = child.exitCode === null
+        ? '引擎启动失败，未取得本机登录凭据'
+        : `引擎进程退出（code ${String(child.exitCode)}）`
+      this.options.log?.(`friends: ${entry.friendId.slice(0, 8)} ${reason}`)
+      throw new Error(reason)
     })
   }
 
@@ -187,7 +192,7 @@ export class EngineManager {
         res.resume()
         const raw = res.headers['set-cookie'] ?? []
         const cookie = raw.map((line) => line.split(';')[0]).filter((part) => part !== undefined && part.length > 0).join('; ')
-        if (cookie.length === 0) reject(new Error(`引擎没有返回登录 Cookie（HTTP ${String(res.statusCode)}）`))
+        if (res.statusCode !== 303 || cookie.length === 0) reject(new Error(`引擎没有返回登录 Cookie（HTTP ${String(res.statusCode)}）`))
         else resolve(cookie)
       })
       req.on('error', reject)
@@ -240,7 +245,8 @@ export class EngineManager {
     const child = entry.child
     entry.cookie = null
     entry.state = 'stopped'
-    if (child === null) return
+    // exit 先于 stderr 关闭和 close。重复停止时不能再等已发过的 exit。
+    if (child === null || child.exitCode !== null || child.signalCode !== null) return
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
         child.kill('SIGKILL')

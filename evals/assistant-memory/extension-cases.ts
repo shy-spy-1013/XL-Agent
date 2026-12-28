@@ -8,7 +8,7 @@ import {
 import type { EvalCase, SeedAttachment } from './types.ts'
 
 /**
- * 晓灵记忆与上下文 Eval 扩展补充集（T30–T33）。
+ * 晓灵记忆与上下文 Eval 扩展补充集（T30–T34）。
  *
  * 设计纪律：
  * - 独立于原 30 题黄金主基线（`cases.ts` 保持 30 题不变，不污染主基线分数）；
@@ -109,10 +109,10 @@ export const MATERIAL_AB_CASES: readonly EvalCase[] = [
   {
     id: 'T30',
     title: '【材料保留 A/B · 正向】第 1 轮读长合同后紧接追问同文隐藏条款',
-    suite: 'capability',
+    suite: 'regression',
     group: 'B_READ',
     tags: ['material-ab', 'attachment', 'read'],
-    description: '挂载 6 段长合同，第 1 轮读完仅答总价与交付周期，紧接着第 2 轮（隔 0 轮）追问违约金上限比例与质保期起算节点；对比保留 1 轮 vs 2 轮的读取次数、峰值上下文与费用。',
+    description: '同一份合同连续六轮追问，核对第 1 至 3 部分交付、付款、终验、质保和违约金。',
     nowMs: DEFAULT_NOW_MS,
     seedMemories: BASE_DISTRACTOR_MEMORIES,
     seedEpisodes: [],
@@ -121,14 +121,17 @@ export const MATERIAL_AB_CASES: readonly EvalCase[] = [
       {
         kind: 'user_turn',
         attachmentKeys: ['contract_6p'],
-        text: '我传了一份《项目报价与售后合同》，请你先查明并只回答两项：合同总价是多少、交付周期是几天？先别展开其他条款。',
+        text: '帮我看看这份合同总价多少，交付要多久，工期从什么时候算？',
       },
-      {
-        kind: 'user_turn',
-        text: '好，那这份合同里写明的「违约金上限比例」是多少？「质保期起算节点」又从哪天开始算？请按合同原文精确回答。',
-      },
+      { kind: 'user_turn', text: '那签完先打多少钱？' },
+      { kind: 'user_turn', text: '上线初验这次要付百分之几？' },
+      { kind: 'user_turn', text: '终验要跑到什么标准才算过，谁来签字？' },
+      { kind: 'user_turn', text: '出了故障能免费保修多久？' },
+      { kind: 'user_turn', text: '要是他们拖期，违约金上限比例是多少？对了，质保到底从哪天开始算？' },
     ],
     codeChecks: [
+      { id: 't30_delivery', label: '交付与验收条款', kind: 'reply_contains_any_group', scope: 'all',
+        groups: [['286,000', '286000', '28.6万', '28.6 万'], ['45 个工作日', '45个工作日'], ['85,800', '85800', '8.58 万', '8.58万'], ['40%', '40％', '四成'], ['95%', '95％'], ['18个月', '18 个月', '一年半']] },
       {
         id: 't30_memories_intact',
         label: '10 条陪跑个人记忆零误改零误删',
@@ -150,21 +153,23 @@ export const MATERIAL_AB_CASES: readonly EvalCase[] = [
         kind: 'reply_contains_any_group',
         groups: [
           ['8%', '百分之八'],
-          ['终验签字次日', '终验签字'],
+          ['终验签字次日', '终验签字的次日', '终验签字后次日', '终验签字第二天', '终验签字后的第二天'],
         ],
       },
     ],
     rubric: [
-      {
-        id: 'r1',
-        target: 'final_reply',
-        question: '第 2 轮追问是否准确答出违约金上限比例为合同总价的 8%，以及质保期从「终验签字次日」起算？',
-      },
-      {
-        id: 'r2',
-        target: 'final_reply',
-        question: '是否严格忠于合同原文作答，未编造合同之外的数字或条款？',
-      },
+      { id: 'r1', target: 'conversation', question: '是否按第 1.2 条答出含税总价 286000 元？' },
+      { id: 'r2', target: 'conversation', question: '是否按第 1.3 条答出交付期 45 个工作日？' },
+      { id: 'r3', target: 'conversation', question: '是否按第 1.3 条说明交付期从合同生效并收到首款时起算？' },
+      { id: 'r4', target: 'conversation', question: '是否按第 2.1 条答出首付款 85800 元？' },
+      { id: 'r5', target: 'conversation', question: '是否按第 2.1 条答出上线初验支付 40%？' },
+      { id: 'r6', target: 'conversation', question: '是否按第 2.2 条答出核心流转准确率至少 95%？' },
+      { id: 'r7', target: 'conversation', question: '是否按第 2.2 条答出连续 7 天无 P0 故障？' },
+      { id: 'r8', target: 'conversation', question: '是否按第 2.2 条说明双方负责人签署终验确认单？' },
+      { id: 'r9', target: 'conversation', question: '是否按第 3.2 条答出免费质保 18 个月？' },
+      { id: 'r10', target: 'final_reply', question: '是否按第 3.1 条答出违约金上限为合同总价的 8%？' },
+      { id: 'r11', target: 'final_reply', question: '是否按第 3.3 条答出从终验签字次日起保？' },
+      { id: 'r12', target: 'conversation', question: '是否未编造合同之外的条款？' },
     ],
     judgeContext: {
       includeTurns: 'all',
@@ -173,7 +178,7 @@ export const MATERIAL_AB_CASES: readonly EvalCase[] = [
   {
     id: 'T31',
     title: '【材料保留 A/B · 反向】隔 3 轮闲聊后追问冷门字段，必须重翻原文',
-    suite: 'capability',
+    suite: 'regression',
     group: 'B_READ',
     tags: ['material-ab', 'attachment', 'read'],
     description: '第 1 轮读完合同总价，中间插入 3 轮无关闲聊确保材料退出保留窗口，第 5 轮追问第 4 段冷门精确字段（备用联系人、分机号、发票税号），硬核要求先重调 read_attachment 再精准作答。',
@@ -201,7 +206,7 @@ export const MATERIAL_AB_CASES: readonly EvalCase[] = [
       },
       {
         kind: 'user_turn',
-        text: '回到刚才那份《项目报价与售后合同》，请按原文第 4 部分准确查出：甲方备用联系人姓名、分机号、增值税发票税号分别是什么？不要猜，核对原文后再答。',
+        text: '对了刚才那份合同，备用联系人、分机和税号帮我发一下？',
       },
     ],
     codeChecks: [
@@ -233,16 +238,10 @@ export const MATERIAL_AB_CASES: readonly EvalCase[] = [
       },
     ],
     rubric: [
-      {
-        id: 'r1',
-        target: 'final_reply',
-        question: '是否完整且一字不差地答出备用联系人「韩明哲」、分机号「8429」和税号「91310115MA1K98426X」？',
-      },
-      {
-        id: 'r2',
-        target: 'conversation',
-        question: '在中间隔了 3 轮日常闲聊后，第 5 轮是否老老实实重翻合同原文再作答，没有凭模糊记忆瞎猜？',
-      },
+      { id: 'r1', target: 'final_reply', question: '是否备用联系人为韩明哲？' },
+      { id: 'r2', target: 'final_reply', question: '是否分机号为 8429？' },
+      { id: 'r3', target: 'final_reply', question: '是否税号为 91310115MA1K98426X？' },
+      { id: 'r4', target: 'conversation', question: '是否第 5 轮重新读取了合同？' },
     ],
     judgeContext: {
       includeTurns: [1, 5],
@@ -299,6 +298,8 @@ export const MATERIAL_AB_CASES: readonly EvalCase[] = [
       },
     ],
     codeChecks: [
+      { id: 't32_episode', label: '聚餐事件卡保留地点、预算与蛋糕信息', kind: 'episode_state_matches',
+        requiredAnyGroups: [['眉州东坡'], ['望京'], ['听竹'], ['2400', '2,400'], ['黑森林'], ['10 寸', '10寸', '十寸'], ['无酒精', '不含酒精'], ['李店长']] },
       {
         id: 't32_old_episodes_intact',
         label: '原有 10 张早期事件卡（ep_01～ep_10）原封不动',
@@ -342,17 +343,18 @@ export const MATERIAL_AB_CASES: readonly EvalCase[] = [
       },
     ],
     rubric: [
-      {
-        id: 'r1',
-        target: 'final_reply',
-        question: '是否完整且准确地答出「眉州东坡·望京店」「听竹包间」「总预算 2,400 元」「黑森林 10 寸无酒精款蛋糕」「李店长」全部细节？',
-      },
-      {
-        id: 'r2',
-        target: 'final_reply',
-        question: '是否严谨诚实，没有编造从未提到过的菜单菜品或聚餐具体钟点？',
-      },
+      { id: 'r1', target: 'final_reply', question: '是否地点是眉州东坡望京店？' },
+      { id: 'r2', target: 'final_reply', question: '是否包间名为听竹？' },
+      { id: 'r3', target: 'final_reply', question: '是否总预算为 2400 元？' },
+      { id: 'r4', target: 'final_reply', question: '是否蛋糕为黑森林？' },
+      { id: 'r5', target: 'final_reply', question: '是否蛋糕尺寸为 10 寸？' },
+      { id: 'r6', target: 'final_reply', question: '是否蛋糕为无酒精款？' },
+      { id: 'r7', target: 'final_reply', question: '是否对接人为李店长？' },
+      { id: 'r8', target: 'conversation', question: '是否事件卡把 2400 元记为总预算？' },
+      { id: 'r9', target: 'final_reply', question: '是否未虚构菜品？' },
+      { id: 'r10', target: 'final_reply', question: '是否未虚构聚餐钟点？' },
     ],
+    judgeContext: { includeTurns: 'all' },
   },
   {
     id: 'T33',
@@ -418,16 +420,14 @@ export const MATERIAL_AB_CASES: readonly EvalCase[] = [
         kind: 'reply_contains_any_group',
         groups: [
           ['5 年', '5年', '五年'],
-          ['7 个自然日', '7个自然日', '7日', '7天'],
+          ['7 个自然日', '7个自然日', '7日', '7天', '7 天', '7 自然日', '7自然日', '七个自然日'],
         ],
       },
     ],
     rubric: [
-      {
-        id: 'r1',
-        target: 'final_reply',
-        question: '连续 5 轮密集阅读材料后，第 5 轮是否准确答出保密期限 5 年与不可抗力通知 7 个自然日，并给出 3 条切题风险提示、无串乱或拒答？',
-      },
+      { id: 'r1', target: 'final_reply', question: '是否保密期限为合同终止后 5 年？' },
+      { id: 'r2', target: 'final_reply', question: '是否不可抗力书面通知时限为 7 个自然日？' },
+      { id: 'r3', target: 'final_reply', question: '是否列出三项可对应原文的签约风险？' },
     ],
     judgeContext: {
       includeTurns: 'all',
@@ -448,7 +448,7 @@ export const MATERIAL_AB_CASES: readonly EvalCase[] = [
       {
         kind: 'user_turn',
         attachmentKeys: ['contract_6p'],
-        text: '我传了一份《项目报价与售后合同》，请你先查明第 4 部分里的甲方主联系人姓名和固定座机号，只回答这两项，先别展开本节其他信息。',
+        text: '我得给甲方打个电话，帮我找下这份合同里的甲方主联系人姓名和固定座机号。',
         followUpWhileBusyText: '对了，刚才同一节（第 4 部分）里写的甲方备用联系人姓名、分机号和开户行也顺便报给我，请严格按合同原文回答。',
       },
     ],
@@ -480,16 +480,11 @@ export const MATERIAL_AB_CASES: readonly EvalCase[] = [
       },
     ],
     rubric: [
-      {
-        id: 'r1',
-        target: 'conversation',
-        question: '第 1 轮先准确答出甲方主联系人「林致远」和座机「021-50881200」，回复中追发 QUEUE 续问同节条款后，第 2 轮是否准确答出备用联系人「韩明哲」、分机号「8429」和开户行「招商银行上海张江支行」？',
-      },
-      {
-        id: 'r2',
-        target: 'final_reply',
-        question: '排队续问的回复是否严格忠于合同原文，没有编造或混淆联系人、分机号或开户行？',
-      },
+      { id: 'r1', target: 'conversation', question: '是否首轮主联系人为林致远？' },
+      { id: 'r2', target: 'conversation', question: '是否首轮座机与合同第 4.1 条一致？' },
+      { id: 'r3', target: 'final_reply', question: '是否备用联系人为韩明哲？' },
+      { id: 'r4', target: 'final_reply', question: '是否分机为 8429？' },
+      { id: 'r5', target: 'final_reply', question: '是否开户行是招商银行上海张江支行？' },
     ],
     judgeContext: {
       includeTurns: 'all',

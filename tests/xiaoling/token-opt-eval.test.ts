@@ -199,7 +199,7 @@ it('用本地假子进程验证并发前只跑一次最大桶轻题，结果恢�
   } finally { rmSync(dir, { recursive: true, force: true }) }
 }, 30_000)
 
-it.each([['fast', 77], ['standard', 81], ['full', 82], [undefined, 82]] as const)('CLI 干跑档位 %s 选中 %i 题', (tier, total) => {
+it.each([['smoke', 17], ['fast', 76], ['standard', 76], ['full', 82], [undefined, 82]] as const)('CLI 干跑档位 %s 选中 %i 题', (tier, total) => {
   const stdout = execFileSync(process.execPath, ['evals/assistant-memory/cli.ts', '--suite', 'all', '--dry-run',
     ...(tier ? ['--tier', tier] : [])], { encoding: 'utf8', timeout: 30_000 })
   expect(stdout).toContain('共 ' + total + ' 道考题')

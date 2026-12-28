@@ -18,9 +18,16 @@ function webm(b: Buffer) {
     if ([0x18538067, 0x1549a966, 0x1f43b675, 0xa0].includes(id.value)) continue
     if (i + size.value > b.length) throw new Error()
     if (id.value === 0x2ad7b1) scale = b.readUIntBE(i, size.value)
-    if (id.value === 0x4489) duration = size.value === 4 ? b.readFloatBE(i) : b.readDoubleBE(i)
+    if (id.value === 0x4489) {
+      if (size.value !== 4 && size.value !== 8) throw new Error('WebM 时长字段长度无效')
+      duration = size.value === 4 ? b.readFloatBE(i) : b.readDoubleBE(i)
+    }
     if (id.value === 0xe7) cluster = b.readUIntBE(i, size.value)
-    if (id.value === 0xa3 || id.value === 0xa1) last = Math.max(last, cluster + b.readInt16BE(i + vint(i).n) + 1)
+    if (id.value === 0xa3 || id.value === 0xa1) {
+      const trackBytes = vint(i).n
+      if (size.value < trackBytes + 3) throw new Error('WebM 时间戳不完整')
+      last = Math.max(last, cluster + b.readInt16BE(i + trackBytes) + 1)
+    }
     i += size.value
   }
   return Math.max(last, duration) * scale / 1e9
@@ -69,11 +76,13 @@ function mp3(b: Buffer) {
   let i = b.toString('ascii', 0, 3) === 'ID3' ? 10 + b.subarray(6,10).reduce((v,n) => v * 128 + n, 0) : 0
   while (i + 4 <= b.length && b[i] === 255 && (b[i+1]! & 224) === 224) {
     const v = (b[i+1]! >> 3) & 3
+    if (v === 1 || (b[i+1]! & 6) === 0) return 0
     const rate = [44100,48000,32000][(b[i+2]! >> 2) & 3]! / (v === 3 ? 1 : v === 2 ? 2 : 4)
     const kbps = (v === 3 ? [0,32,40,48,56,64,80,96,112,128,160,192,224,256,320] : [0,8,16,24,32,40,48,56,64,80,96,112,128,144,160])[b[i+2]! >> 4]
     if (!kbps || !rate) return 0
     const samples = v === 3 ? 1152 : 576
     i += Math.floor(samples * 125 * kbps / rate) + ((b[i+2]! >> 1) & 1)
+    if (i > b.length) return 0
     seconds += samples / rate
   }
   return seconds

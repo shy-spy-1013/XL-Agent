@@ -382,7 +382,7 @@ export function decodeScheduleOccurrenceCursor(cursor: string): ScheduleOccurren
   return { scheduledFor: envelope.s as number | null, occurrenceKey: envelope.k }
 }
 
-/** 与持久层 `listScheduleOccurrenceRecords` 的 SQL 排序一致：NULL 在前，再按到期、key。 */
+/** 与持久层任务历史取数及运行时分页一致，空到期日在前，再按到期时间和唯一键排序。 */
 export function compareScheduleOccurrenceCursor(
   a: ScheduleOccurrenceCursor,
   b: ScheduleOccurrenceCursor,

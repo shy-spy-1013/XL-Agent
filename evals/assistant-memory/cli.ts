@@ -1,29 +1,50 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import type { EvalRunSummary } from './summary-gate.ts'
 import { resolveModelPricing } from '../../packages/core-services/cost-metering/src/pi-ai-catalog.ts'
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { EVAL_CASES } from './cases.ts'
 import { ALL_EVAL_CASES, MATERIAL_AB_CASES } from './extension-cases.ts'
 import { HARD_CHALLENGE_CASES } from './hard-cases.ts'
 import { V2_CORE_CASES } from './v2-core-cases.ts'
 import { V3_NEW_CASES } from './v3-new-cases.ts'
-import { buildJudgePacket, purposeUsageTable, renderHtmlReport, validateJudgeVerdictFile } from './report.ts'
+import {
+  buildJudgePacket, dedupePromptPayloads, evaluateOverallCasePass, passMetrics, purposeUsageTable,
+  renderHtmlReport, restorePromptPayloads, splitJudgeBatches, summarizePairedModels, validateJudgeVerdictFile, wilson95,
+} from './report.ts'
 import { mergeEvalEnvWithLocalFile, resolveRealModelConfigFromEnv, runEvalCase } from './sandbox-runner.ts'
 import { createEvalStubExtractRunner, EvalStubLlmAdapter } from './stub-adapter.ts'
 import type { EvalCase, EvalCaseResult, EvalRunArtifact, JudgeVerdictFile } from './types.ts'
 import { buildErrorCaseResult, isRateLimitErrorMessage, runCasesInWorkerPool } from './worker-pool.ts'
 
-/** See docs/EVAL.md for usage and scoring. */
+const catalog = [...ALL_EVAL_CASES, ...V2_CORE_CASES, ...V3_NEW_CASES, ...HARD_CHALLENGE_CASES]
+
+const help = `pnpm eval:memory [选项]
+  --suite regression|capability|new|hard|all|material-ab|v2  按题库分组，未指定套件和档位时默认基础 30 题
+  --tier smoke|standard|fast|full  快检 / 排除重题和长历史（fast 同 standard）/ 全部
+  --case T01,T03  只跑子集    --exclude-heavy  跳过重题    --dry-run  零费用结构检查
+  --stub  离线桩测    --runs <1-10>  多轮稳定性    --concurrency <1-10>  并发数
+  --out-dir <dir>  输出目录    --dedupe-prompts  压缩存储提示词
+  --judge-batch-size <1-5>  隔离判卷包题数，默认 5
+  --merge-grades <grades.json> --run <run.json 或 latest-run.json> [--baseline <run.json>]
+  --import-blind-review <看板导出完整 JSON> --run <run.json 或 latest-run.json>
+  --compare-runs <leftRunJson> --against <rightRunJson> [--out-dir <dir>]  输出 paired-models.json
+  --calibrate-judge <verdictsJson>  校准裁判`
 
 interface CliArgs {
   noFailOnError: boolean
   dryRun: boolean
   stubMode: boolean
   excludeHeavy: boolean
-  tier?: 'fast' | 'standard' | 'full'
+  tier?: EvalRunSummary['tier']
+  judgeBatchSize: number
+  dedupePrompts: boolean
+  comparePath?: string
+  againstPath?: string
+  blindReviewPath?: string
+  calibratePath?: string
   suite?: 'regression' | 'capability' | 'material-ab' | 'v2' | 'new' | 'hard' | 'all'
   caseIds?: string[]
   runs: number
@@ -48,28 +69,45 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
     stubMode: process.env.EVAL_STUB_MODE === '1',
     excludeHeavy: false,
     runs: 1,
+    judgeBatchSize: 5,
+    dedupePrompts: false,
     outDir: resolve(process.cwd(), 'workspace', 'reports', 'evals'),
     explicitOutDir: false,
   }
 
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i]
-    if (token === '--dry-run') args.dryRun = true
+    const value = () => {
+      const next = argv[++i]
+      if (!next?.trim() || next.startsWith('--')) throw new Error(token + ' 缺少参数')
+      return next
+    }
+    if (token === '--dedupe-prompts') args.dedupePrompts = true
+    else if (token === '--judge-batch-size') {
+      const size = Number(value())
+      if (!Number.isInteger(size) || size < 1 || size > 5) throw new Error('--judge-batch-size 每批限 1 至 5 题')
+      args.judgeBatchSize = size
+    } else if (token === '--compare-runs') args.comparePath = resolve(value())
+    else if (token === '--against') args.againstPath = resolve(value())
+    else if (token === '--import-blind-review') args.blindReviewPath = resolve(value())
+    else if (token === '--calibrate-judge') args.calibratePath = value()
+    else if (token === '--dry-run') args.dryRun = true
     else if (token === '--no-fail-on-error') args.noFailOnError = true
     else if (token === '--stub') args.stubMode = true
     else if (token === '--exclude-heavy') args.excludeHeavy = true
     else if (token === '--tier') {
       const tier = argv[++i]
-      if (tier !== 'fast' && tier !== 'standard' && tier !== 'full') throw new Error('--tier 仅支持 fast、standard 或 full')
+      if (tier !== 'smoke' && tier !== 'fast' && tier !== 'standard' && tier !== 'full') throw new Error('--tier 仅支持 smoke、fast、standard 或 full')
       args.tier = tier
-    } else if (token === '--suite' && argv[i + 1]) {
-      const val = argv[++i]
+    } else if (token === '--suite') {
+      const val = value()
       if (val === 'regression' || val === 'capability' || val === 'material-ab' || val === 'v2' || val === 'new' || val === 'hard' || val === 'all') args.suite = val
+      else throw new Error('无效的 --suite')
     } else if (token === '--runs' && argv[i + 1]) {
       const n = Number(argv[++i])
       if (Number.isFinite(n) && n >= 1) args.runs = Math.min(10, Math.max(1, Math.trunc(n)))
-    } else if (token === '--case' && argv[i + 1]) {
-      args.caseIds = argv[++i]!.split(',').map((s) => s.trim()).filter((s) => s.length > 0)
+    } else if (token === '--case') {
+      args.caseIds = value().split(',').map((s) => s.trim()).filter((s) => s.length > 0)
     } else if (token === '--out-dir' && argv[i + 1]) {
       args.outDir = resolve(process.cwd(), argv[++i]!)
       args.explicitOutDir = true
@@ -86,10 +124,10 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
       args.baselinePath = resolve(process.cwd(), argv[++i]!)
     } else if (token === '--baseline-grades' && argv[i + 1]) {
       args.baselineGradesPath = resolve(process.cwd(), argv[++i]!)
-    } else if (token === '--merge-grades' && argv[i + 1]) {
-      args.mergeGradesPath = resolve(process.cwd(), argv[++i]!)
-    } else if ((token === '--run' || token === '--packet') && argv[i + 1]) {
-      args.runJsonPath = resolve(process.cwd(), argv[++i]!)
+    } else if (token === '--merge-grades') {
+      args.mergeGradesPath = resolve(value())
+    } else if (token === '--run' || token === '--packet') {
+      args.runJsonPath = resolve(value())
     } else if ((token === '--concurrency' || token === '-j') && argv[i + 1]) {
       const n = Number(argv[++i])
       if (Number.isFinite(n) && n >= 1) args.concurrency = Math.min(10, Math.max(1, Math.trunc(n)))
@@ -99,6 +137,11 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
       args.workerOutPath = resolve(process.cwd(), argv[++i]!)
     }
   }
+  if (!!args.comparePath !== !!args.againstPath) throw new Error('--compare-runs 和 --against 必须一起使用')
+  if ([args.comparePath, args.mergeGradesPath, args.blindReviewPath, args.calibratePath].filter(Boolean).length > 1)
+    throw new Error('请一次只指定一种报告操作')
+  if (args.runJsonPath && !args.mergeGradesPath && !args.blindReviewPath)
+    throw new Error('--run 需搭配 --merge-grades 或 --import-blind-review')
   if (args.materialRetentionTurns === undefined && args.abRetentionList === undefined) {
     const envKeep = Number(process.env.ASSISTANT_MATERIAL_KEEP_ROUNDS)
     if (process.env.ASSISTANT_MATERIAL_KEEP_ROUNDS !== undefined && Number.isFinite(envKeep) && envKeep >= 1) {
@@ -108,36 +151,38 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
   return args
 }
 
-function selectCases(args: CliArgs): readonly EvalCase[] {
-  let list: EvalCase[]
-  if (args.suite === 'material-ab') {
-    list = [...MATERIAL_AB_CASES]
-  } else if (args.suite === 'v2') {
-    list = [...V2_CORE_CASES]
-  } else if (args.suite === 'new') {
-    list = [...V3_NEW_CASES]
-  } else if (args.suite === 'hard') {
-    list = [...HARD_CHALLENGE_CASES]
-  } else if (args.suite === 'regression') {
-    list = [...EVAL_CASES, ...MATERIAL_AB_CASES, ...V2_CORE_CASES]
-  } else if (args.suite === 'all') {
-    list = [...EVAL_CASES, ...MATERIAL_AB_CASES, ...V2_CORE_CASES, ...V3_NEW_CASES, ...HARD_CHALLENGE_CASES]
-  } else if (args.suite !== undefined) {
-    list = EVAL_CASES.filter((c) => c.suite === args.suite)
-  } else if (args.caseIds !== undefined && args.caseIds.length > 0) {
-    list = [...ALL_EVAL_CASES, ...V2_CORE_CASES, ...V3_NEW_CASES, ...HARD_CHALLENGE_CASES]
-  } else {
-    list = [...EVAL_CASES]
+export function selectCases({ suite, tier, caseIds, excludeHeavy }: Pick<CliArgs, 'suite' | 'tier' | 'caseIds' | 'excludeHeavy'>): readonly EvalCase[] {
+  const pool = suite === 'material-ab' ? MATERIAL_AB_CASES
+    : suite === 'v2' ? V2_CORE_CASES
+    : !suite && !tier && !caseIds ? EVAL_CASES : catalog
+  const wanted = caseIds && new Set(caseIds)
+  const selected = pool.filter(c => {
+    if (suite && suite !== 'all' && suite !== 'material-ab' && suite !== 'v2' && c.suite !== suite) return false
+    if (wanted && !wanted.has(c.id)) return false
+    if (tier === 'smoke') return c.tags.includes('smoke')
+    if (tier === 'fast' || tier === 'standard') return !c.tags.includes('heavy') && !c.tags.includes('long-history')
+    return tier === 'full' || !excludeHeavy || !c.tags.includes('heavy')
+  })
+  if (wanted && wanted.size !== selected.length) throw new Error('--case 包含未知题号或题目不在所选套件和档位内')
+  return selected
+}
+
+// 默认目录按套件和档位分开，快检和子集不能覆盖正式全量的 latest-*。
+function selectionScope(args: CliArgs) {
+  const suiteTag = args.caseIds ? 'subset' : args.suite ?? (args.tier ? 'all' : 'default')
+  const tier = args.caseIds && (!args.tier || args.tier === 'full') ? 'standard' : args.tier
+  const dirs = {
+    default: '', subset: 'subset', 'material-ab': 'material-ab', v2: 'v2-core',
+    new: 'v3-new', hard: 'hard-challenge', capability: 'capability',
+    regression: 'regression-' + catalog.filter(c => c.suite === 'regression').length,
+    all: 'full-' + catalog.length,
   }
-  if (args.excludeHeavy || args.tier === 'standard' || args.tier === 'fast') {
-    list = list.filter((c) => !c.tags.includes('heavy'))
+  let folder = dirs[suiteTag]
+  if (!args.caseIds && args.tier !== 'full' && (args.tier || args.excludeHeavy)) {
+    folder = [suiteTag, args.tier ?? 'exclude-heavy'].join('-')
   }
-  if (args.tier === 'fast') list = list.filter(c => !c.tags.includes('long-history'))
-  if (args.caseIds !== undefined && args.caseIds.length > 0) {
-    const wanted = new Set(args.caseIds)
-    list = list.filter((c) => wanted.has(c.id))
-  }
-  return list
+  const outDir = args.explicitOutDir ? args.outDir : join(args.outDir, folder)
+  return { suiteTag, tier, outDir }
 }
 
 function runDryCheck(cases: readonly EvalCase[]): number {
@@ -193,7 +238,124 @@ function readRunArtifactFile(path: string, flagName: string): EvalRunArtifact {
     }
     throw new Error(`${flagName} 缺少 results 数组，请传入有效的 run.json：${path}`)
   }
-  return raw as unknown as EvalRunArtifact
+  return restorePromptPayloads(raw as unknown as EvalRunArtifact)
+}
+
+function runLocation(path: string, runId: string) {
+  if (!/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127}$/u.test(runId)) throw new Error('运行标识无效')
+  const local = basename(path) === 'run.json'
+  const root = local ? dirname(dirname(path)) : dirname(path)
+  const dir = local ? dirname(path) : join(root, runId)
+  if (dirname(resolve(dir)) !== resolve(root)) throw new Error('运行目录无效')
+  return { root, dir }
+}
+
+function readRunWithGrades(path: string) {
+  const artifact = readRunArtifactFile(path, '--run')
+  const { dir, root } = runLocation(path, artifact.runId)
+  const local = join(dir, 'grades.json')
+  const latest = join(root, 'latest-grades.json')
+  const grades = existsSync(local) ? readJsonFile<JudgeVerdictFile>(local)
+    : existsSync(latest) ? readJsonFile<JudgeVerdictFile>(latest) : undefined
+  const verdicts = grades && (existsSync(local) || grades.runId === artifact.runId)
+    ? validateJudgeVerdictFile(artifact, grades) : undefined
+  return { artifact, verdicts, root, dir }
+}
+
+function compareRuns(leftPath: string, rightPath: string, outDir: string) {
+  function side(path: string) {
+    const { artifact, verdicts } = readRunWithGrades(path)
+    const { providerId, modelId, runId, results } = artifact
+    const outcomes: Record<string, boolean | null> = Object.create(null)
+    for (const r of results) {
+      if (Object.hasOwn(outcomes, r.caseId)) throw new Error('横评题号重复')
+      const { status } = evaluateOverallCasePass(r, verdicts?.verdicts[r.caseId])
+      outcomes[r.caseId] = status === 'PASS' ? true : status === 'FAIL' ? false : null
+    }
+    return { providerId, modelId, runId, outcomes }
+  }
+  const left = side(leftPath)
+  const right = side(rightPath)
+  const report = { left, right, ...summarizePairedModels(left.outcomes, right.outcomes) }
+  const json = JSON.stringify(report, null, 2)
+  mkdirSync(outDir, { recursive: true })
+  writeFileSync(join(outDir, 'paired-models.json'), json)
+  console.log(json)
+}
+
+interface BlindReviewExport {
+  runId: string
+  blind: boolean
+  mode: string
+  reviews: Array<{
+    runId: string
+    caseId: string
+    fingerprint: string
+    hiddenKey: { status: string }
+    decision: 'ok' | 'fail'
+    reason: string
+    cause: string
+  }>
+}
+
+function importBlindReview(runPath: string, reviewPath: string) {
+  const { artifact, dir, root, verdicts } = readRunWithGrades(runPath)
+  const { runId, results } = artifact
+  const data = readJsonFile<BlindReviewExport>(reviewPath)
+  if (data.blind !== true || data.runId !== runId || data.mode !== artifact.mode
+    || !Array.isArray(data.reviews) || !data.reviews.length) throw new Error('请导入本轮盲审导出的完整 JSON')
+  const summaryPath = join(dir, 'summary.json')
+  const latestPath = join(root, 'latest-summary.json')
+  const summary = readJsonFile<EvalRunSummary>(summaryPath)
+  if (summary.runId !== runId) throw new Error('摘要与盲审批次不符')
+  const byId = new Map(results.map(r => [r.caseId, r]))
+  const reviewed = new Set<string>()
+  let agreed = 0, machinePass = 0, humanPass = 0
+  const disagreements: Array<{ caseId: string; reason: string; cause: string }> = []
+  for (const row of data.reviews) {
+    const { caseId, decision, reason, cause } = row
+    const result = byId.get(caseId)
+    if (!result || row.runId !== runId || reviewed.has(caseId)
+      || row.fingerprint !== createHash('sha256').update(JSON.stringify(result)).digest('hex').slice(0, 24))
+      throw new Error('盲审题号重复、跨批次或证据指纹不符')
+    if (!['ok', 'fail'].includes(decision) || typeof reason !== 'string' || typeof cause !== 'string')
+      throw new Error('盲审结论缺失或格式无效')
+    const { status } = evaluateOverallCasePass(result, verdicts?.verdicts[caseId])
+    const machine = status === 'PASS' ? 'ok' : status === 'FAIL' ? 'fail' : undefined
+    if (!machine || row.hiddenKey?.status !== machine) throw new Error('机器判定未完成或隐藏键与本轮判定不符')
+    reviewed.add(caseId)
+    if (machine === 'ok') machinePass++
+    if (decision === 'ok') humanPass++
+    if (decision === machine) agreed++
+    else disagreements.push({ caseId, reason, cause })
+  }
+
+  // 与看板 enterBlind 保持相同的必审范围，抽样允许任意五道通过题。
+  const required = results.filter(r => {
+    const verdict = verdicts?.verdicts[r.caseId]
+    const uncertain = (text?: string) => /存疑|证据不足/u.test(text ?? '')
+    return evaluateOverallCasePass(r, verdict).status !== 'PASS'
+      || uncertain(verdict?.summary) || verdict?.items.some(item => uncertain(item.reason))
+  })
+  if (!required.length) {
+    const focus = byId.get('N07') ?? results.find(r => r.suite === 'hard')
+    if (focus) required.push(focus)
+  }
+  const n = reviewed.size
+  if (required.some(r => !reviewed.has(r.caseId)) || n < Math.min(results.length, required.length + 5))
+    throw new Error('未覆盖全部必审题和通过题抽样')
+  const agreementRate = agreed / n
+  const expected = (machinePass * humanPass + (n - machinePass) * (n - humanPass)) / (n * n)
+  // 两侧全为同一类别时分母为零，不能把原始一致率当作 κ。
+  const kappa = expected === 1 ? undefined : (agreementRate - expected) / (1 - expected)
+  const manualBlindReview = { status: 'completed' as const, reviewedCount: n, agreementRate, kappa }
+  const report = { runId, ...manualBlindReview, kappa: kappa ?? null, disagreements }
+  const latest = existsSync(latestPath) ? readJsonFile<EvalRunSummary>(latestPath) : undefined
+  const json = JSON.stringify({ ...summary, manualBlindReview }, null, 2) + '\n'
+  writeFileSync(join(dir, 'blind-review-summary.json'), JSON.stringify(report, null, 2))
+  writeFileSync(summaryPath, json)
+  if (latest?.runId === runId || (!latest && basename(runPath) === 'latest-run.json')) writeFileSync(latestPath, json)
+  console.log(JSON.stringify(manualBlindReview))
 }
 
 function resolveBaselineGradesCandidate(runPath: string): string | undefined {
@@ -253,6 +415,7 @@ async function showDashboard(root: string, artifact: EvalRunArtifact): Promise<v
 
 function writeMultiRunSummary(effectiveOutDir: string, batchId: string): void {
   if (!existsSync(effectiveOutDir)) return
+  if (!/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127}$/u.test(batchId)) throw new Error('多轮标识无效')
   const escapeHtml = (raw: string): string => raw
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
@@ -260,7 +423,7 @@ function writeMultiRunSummary(effectiveOutDir: string, batchId: string): void {
     .replaceAll('"', '&quot;')
   const entries: Array<{ artifact: EvalRunArtifact; verdicts?: JudgeVerdictFile }> = []
   for (const dirEntry of readdirSync(effectiveOutDir, { withFileTypes: true })) {
-    if (!dirEntry.isDirectory() || !dirEntry.name.startsWith('eval-')) continue
+    if (!dirEntry.isDirectory()) continue
     const runPath = join(effectiveOutDir, dirEntry.name, 'run.json')
     if (!existsSync(runPath)) continue
     try {
@@ -328,7 +491,7 @@ function writeMultiRunSummary(effectiveOutDir: string, batchId: string): void {
     const totalRuns = cells.length
     const overallPassCount = cells.filter((x) => x.overall === 'PASS').length
     const codePassCount = cells.filter((x) => x.codePass).length
-    const pendingCount = cells.filter((x) => x.overall === 'PENDING').length
+    const pendingCount = cells.filter(x => x.overall === 'PENDING' || x.overall === 'MISSING').length
     const stability = pendingCount > 0
       ? '待判'
       : overallPassCount === totalRuns
@@ -348,6 +511,10 @@ function writeMultiRunSummary(effectiveOutDir: string, batchId: string): void {
       title: meta.title,
       overallPassCount,
       codePassCount,
+      codeMetrics: passMetrics(codePassCount, totalRuns, totalRuns),
+      ...(pendingCount > 0
+        ? { passAtK: null, passPowerK: null, wilson95: null }
+        : passMetrics(overallPassCount, totalRuns, totalRuns)),
       totalRuns,
       passRate: `${overallPassCount}/${totalRuns}`,
       codePassRate: `${codePassCount}/${totalRuns}`,
@@ -370,7 +537,23 @@ function writeMultiRunSummary(effectiveOutDir: string, batchId: string): void {
   const avgCacheHitRatePct = totalInputAll > 0 ? Math.round((totalCacheAll / totalInputAll) * 1000) / 10 : 0
   const totalDurationSec = Math.round(entries.reduce((s, e) => s + e.artifact.results.reduce((ss, r) => ss + r.usage.durationMs, 0), 0) / 100) / 10
 
+  // 未判完时只公布硬判统计，避免把待判计入失败。区间以逐次通过率为口径。
+  const aggregate = (counts: number[]) => ({
+    passAtK: counts.filter(n => n > 0).length / counts.length,
+    passPowerK: counts.filter(n => n === entries.length).length / counts.length,
+    wilson95: wilson95(counts.reduce((sum, n) => sum + n, 0), counts.length * entries.length),
+  })
+  const codeMetrics = aggregate(summaryRows.map(row => row.codePassCount))
+  const metrics = pendingCasesCount ? codeMetrics : aggregate(summaryRows.map(row => row.overallPassCount))
+  const metricsLabel = pendingCasesCount ? '仅硬判（综合待判）' : '综合'
+  const percent = (n: number) => (n * 100).toFixed(2) + '%'
+  const metricsText = metricsLabel + ' · k=' + entries.length + ' · pass@k ' + percent(metrics.passAtK)
+    + ' · pass^k ' + percent(metrics.passPowerK) + ' · 逐次通过率 Wilson 95% CI ' + metrics.wilson95.map(percent).join(' – ')
   const multiRunPayload = {
+    k: entries.length,
+    metricBasis: pendingCasesCount ? 'code' : 'overall',
+    ...metrics,
+    codeMetrics,
     batchId,
     generatedAt: new Date().toISOString(),
     suite: suiteLabel,
@@ -395,6 +578,8 @@ function writeMultiRunSummary(effectiveOutDir: string, batchId: string): void {
     '',
     `- 批次：\`${batchId}\` · 套件：\`${suiteLabel}\` · 轮数：${entries.length}（已独立批卷 ${multiRunPayload.judgedRuns}/${entries.length}）`,
     `- 汇总：共 ${summaryRows.length} 题 · 稳定通过 ${stablePassCount} · 偶发抖动 ${flakyCount} · 持续失败 ${alwaysFailCount}${pendingCasesCount > 0 ? ` · 待判 ${pendingCasesCount}` : ''} · 累计花费 ¥${multiRunPayload.totals.totalCostCny.toFixed(4)} · 平均缓存 ${avgCacheHitRatePct.toFixed(1)}% · 总耗时 ${totalDurationSec.toFixed(1)}s`,
+    '',
+    '- ' + metricsText,
     '',
     `| 题号 | 分组 | 档位 | 标题 | 综合通过率 | 硬判通过率 | 稳定性 | ${runHeaders.join(' | ')} | 平均耗时(s) | 缓存% | 累计费用(¥) |`,
     `|---|---|---|---|---:|---:|---|${runHeaders.map(() => '---').join('|')}|---:|---:|---:|`,
@@ -442,6 +627,7 @@ th{background:#f1f5f9;position:sticky;top:0}
 </style></head><body>
 <h1>晓灵评测多轮稳定性汇总</h1>
 <div class="meta">批次：${escapeHtml(batchId)} · 套件：${escapeHtml(suiteLabel)} · 总轮数：${entries.length} · 已独立批卷：${multiRunPayload.judgedRuns}/${entries.length} · 平均缓存命中：${avgCacheHitRatePct.toFixed(1)}% · 总耗时：${totalDurationSec.toFixed(1)}s</div>
+<div class="meta">${escapeHtml(metricsText)}</div>
 <div class="cards">
 <div class="card"><div>题数</div><div class="v">${summaryRows.length}</div></div>
 <div class="card"><div>稳定通过</div><div class="v" style="color:#166534">${stablePassCount}</div></div>
@@ -463,6 +649,7 @@ ${pendingCasesCount > 0 ? `<div class="card"><div>待判</div><div class="v" sty
   writeFileSync(join(effectiveOutDir, 'latest-multi-run.json'), jsonText, 'utf8')
   writeFileSync(join(effectiveOutDir, 'latest-multi-run.md'), mdText, 'utf8')
   writeFileSync(join(effectiveOutDir, 'latest-multi-run.html'), htmlText, 'utf8')
+  console.log(metricsText)
   process.stdout.write(`- 多轮稳定性汇总（HTML）：${multiHtmlPath}\n- 多轮稳定性汇总（MD）：${multiMdPath}\n- 多轮稳定性汇总（JSON）：${multiJsonPath}\n`)
 }
 
@@ -474,7 +661,8 @@ function revision() {
   catch { return { gitCommit: 'unknown', dirty: true } }
 }
 
-function writeSummary(artifact: EvalRunArtifact, dir: string, root: string, allowFailures: boolean, grades?: JudgeVerdictFile) {
+function writeSummary(artifact: EvalRunArtifact, dir: string, root: string, allowFailures: boolean,
+  grades?: JudgeVerdictFile, isLatest = true) {
   const { results, mode, runId, excludedHeavy } = artifact
   const ids = results.map(r => r.caseId).sort()
   const unique = new Set(ids)
@@ -517,7 +705,7 @@ function writeSummary(artifact: EvalRunArtifact, dir: string, root: string, allo
   }
   const summary: EvalRunSummary = {
     schemaVersion: 1, runId, mode, excludedHeavy,
-    suite: suite && ['default', 'regression', 'capability', 'material-ab', 'v2', 'new', 'hard', 'all'].includes(suite)
+    suite: suite && ['subset', 'default', 'regression', 'capability', 'material-ab', 'v2', 'new', 'hard', 'all'].includes(suite)
       ? suite : 'default',
     tier: artifact.experimentConfig?.tier ?? (excludedHeavy ? 'standard' : 'full'),
     codeRevision: { gitCommit: gitCommit && /^[a-f0-9]{40,64}$/u.test(gitCommit) ? gitCommit : 'unknown',
@@ -534,7 +722,7 @@ function writeSummary(artifact: EvalRunArtifact, dir: string, root: string, allo
   const json = JSON.stringify(summary, null, 2) + '\n'
   writeFileSync(join(dir, 'summary.json'), json)
   const latest = join(root, 'latest-summary.json')
-  if (!grades || !existsSync(latest) || readJsonFile<EvalRunSummary>(latest).runId === runId) writeFileSync(latest, json)
+  if (isLatest) writeFileSync(latest, json)
   console.log('模式 | 执行异常 | 硬判通过 | 待独立复判')
   console.log([mode, codeChecks.errored, codeChecks.passed + '/' + ids.length, judge.pendingCases].join(' | '))
   if (!allowFailures && (codeChecks.errored || codeChecks.failed || summary.missingExpectedCaseCount || summary.duplicateCaseIdsCount)) {
@@ -543,11 +731,28 @@ function writeSummary(artifact: EvalRunArtifact, dir: string, root: string, allo
 }
 
 async function main(): Promise<void> {
-  const args = parseCliArgs(process.argv.slice(2))
+  const argv = process.argv.slice(2)
+  if (argv.includes('--help') || argv.includes('-h')) return console.log(help)
+  const args = parseCliArgs(argv)
+  if (args.calibratePath) {
+    const result = spawnSync(process.execPath, [join(import.meta.dirname, 'canary/calibrate.ts'), args.calibratePath],
+      { stdio: 'inherit', timeout: 30_000 })
+    if (result.error) throw result.error
+    process.exitCode = result.status ?? 2
+    return
+  }
+  if (args.comparePath && args.againstPath) {
+    compareRuns(args.comparePath, args.againstPath, args.outDir)
+    return
+  }
+  if (args.blindReviewPath) {
+    if (!args.runJsonPath) throw new Error('--import-blind-review 需要 --run')
+    importBlindReview(args.runJsonPath, args.blindReviewPath)
+    return
+  }
 
   if (args.workerCaseId !== undefined && args.workerOutPath !== undefined) {
-    const allKnownCases = [...EVAL_CASES, ...MATERIAL_AB_CASES, ...V2_CORE_CASES, ...V3_NEW_CASES, ...HARD_CHALLENGE_CASES]
-    const item = allKnownCases.find((c) => c.id === args.workerCaseId)
+    const item = catalog.find((c) => c.id === args.workerCaseId)
     if (item === undefined) {
       throw new Error(`worker 找不到考题：${args.workerCaseId}`)
     }
@@ -587,12 +792,12 @@ async function main(): Promise<void> {
     if (!existsSync(args.mergeGradesPath)) {
       throw new Error(`找不到裁判结果文件 --merge-grades: ${args.mergeGradesPath}`)
     }
-    const runPath = args.runJsonPath ?? join(args.outDir, 'latest-run.json')
+    const runPath = args.runJsonPath ?? join(selectionScope(args).outDir, 'latest-run.json')
     if (!existsSync(runPath)) {
       throw new Error(`找不到运行结果文件: ${runPath}`)
     }
     const artifact = readRunArtifactFile(runPath, '--run')
-    if (!/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127}$/u.test(artifact.runId)) throw new Error('运行标识无效')
+    const { root, dir } = runLocation(runPath, artifact.runId)
     const rawVerdictFile = readJsonFile<JudgeVerdictFile>(args.mergeGradesPath)
     const verdictFile = validateJudgeVerdictFile(artifact, rawVerdictFile, { requireCompleteRubric: true })
     const base = readBaseline(args.baselinePath, args.baselineGradesPath)
@@ -601,31 +806,46 @@ async function main(): Promise<void> {
       ...(base.artifact === undefined ? {} : { baselineArtifact: base.artifact }),
       ...(base.verdicts === undefined ? {} : { baselineVerdictFile: base.verdicts }),
     })
-    const runSpecificDir = dirname(runPath)
-    const outHtml = basename(runPath) === 'run.json'
-      ? join(runSpecificDir, 'report.html')
-      : join(args.outDir, `${artifact.runId}-graded-report.html`)
-    mkdirSync(args.outDir, { recursive: true })
-    mkdirSync(dirname(outHtml), { recursive: true })
-    writeFileSync(outHtml, html, 'utf8')
-    writeFileSync(join(args.outDir, 'latest-report.html'), html, 'utf8')
-    writeFileSync(join(args.outDir, 'latest-grades.json'), JSON.stringify(verdictFile, null, 2), 'utf8')
-    if (basename(runPath) === 'run.json') {
-      writeFileSync(join(runSpecificDir, 'grades.json'), JSON.stringify(verdictFile, null, 2), 'utf8')
+    const missing = artifact.results.some(r => r.rubric.length && !Object.hasOwn(verdictFile.verdicts, r.caseId))
+    if (missing) {
+      // 早期无清单的基线对比可预览待判项，但不得发布为正式成绩。
+      if (!artifact.expectedCaseIds && base.artifact && basename(runPath) === 'run.json') {
+        writeFileSync(join(dir, 'report.html'), html)
+        console.warn('旧版基线对比仅生成预览，未覆盖全部题号，未合并成绩')
+        return
+      }
+      throw new Error('裁判文件未覆盖全部预期题号')
     }
-    const root = basename(runPath) === 'run.json' ? dirname(runSpecificDir) : runSpecificDir
-    const dir = basename(runPath) === 'run.json' ? runSpecificDir : join(root, artifact.runId)
-    if (dirname(resolve(dir)) !== resolve(root)) throw new Error('运行目录无效')
     mkdirSync(dir, { recursive: true })
-    writeSummary(artifact, dir, root, args.noFailOnError, verdictFile)
-    if (artifact.experimentConfig?.batchId !== undefined && basename(runSpecificDir) === artifact.runId) {
-      writeMultiRunSummary(root, artifact.experimentConfig.batchId)
+    const grades = JSON.stringify(verdictFile, null, 2)
+    const outHtml = join(dir, 'report.html')
+    writeFileSync(outHtml, html)
+    writeFileSync(join(dir, 'grades.json'), grades)
+    const latestRun = join(root, 'latest-run.json')
+    const isLatest = basename(runPath) === 'latest-run.json' || !existsSync(latestRun)
+      || readRunArtifactFile(latestRun, '--run').runId === artifact.runId
+    if (isLatest) {
+      writeFileSync(join(root, 'latest-grades.json'), grades)
+      writeFileSync(join(root, 'latest-report.html'), html)
     }
-    if (basename(runSpecificDir) === artifact.runId || basename(runPath) === 'latest-run.json') {
-      const dashboardRoot = !args.explicitOutDir && (basename(root) === 'material-ab' || basename(root) === 'v2-core' || /^(?:full-\d+|regression-\d+|v3-new|hard-challenge)$/u.test(basename(root))) ? dirname(root) : root
-      await showDashboard(dashboardRoot, artifact)
+    if (args.explicitOutDir && args.outDir !== root) {
+      mkdirSync(args.outDir, { recursive: true })
+      writeFileSync(join(args.outDir, 'latest-grades.json'), grades)
+      writeFileSync(join(args.outDir, 'latest-report.html'), html)
     }
-    process.stdout.write(`已校验并合并 评审人结果，生成成绩单：${outHtml}\n`)
+    if (basename(runPath) !== 'run.json') {
+      writeFileSync(join(args.explicitOutDir ? args.outDir : root, artifact.runId + '-graded-report.html'), html)
+    }
+    writeSummary(artifact, dir, root, args.noFailOnError, verdictFile, isLatest)
+    if (artifact.experimentConfig?.batchId) writeMultiRunSummary(root, artifact.experimentConfig.batchId)
+    if (basename(dir) === artifact.runId) {
+      await showDashboard(root, artifact)
+      // macOS 的临时目录可能同时使用 /var 和 /private/var 两种路径。
+      if (existsSync(args.outDir) && realpathSync(root).startsWith(realpathSync(args.outDir) + sep)) {
+        await showDashboard(args.outDir, artifact)
+      }
+    }
+    process.stdout.write('已校验并合并独立裁判结果，生成成绩单：' + outHtml + '\n')
     return
   }
 
@@ -640,35 +860,12 @@ async function main(): Promise<void> {
     return
   }
 
-  const extensionIds = new Set(MATERIAL_AB_CASES.map((c) => c.id))
-  const v2Ids = new Set(V2_CORE_CASES.map((c) => c.id))
-  const newIds = new Set(V3_NEW_CASES.map((c) => c.id))
-  const hardIds = new Set(HARD_CHALLENGE_CASES.map((c) => c.id))
-  const isFullAllRun = args.suite === 'all'
-  const isMaterialExtensionRun = !isFullAllRun && (args.suite === 'material-ab' || selected.every((c) => extensionIds.has(c.id)))
-  const isV2Run = !isFullAllRun && (args.suite === 'v2' || selected.every((c) => v2Ids.has(c.id)))
-  const isNewRun = !isFullAllRun && (args.suite === 'new' || selected.every((c) => newIds.has(c.id)))
-  const isHardRun = !isFullAllRun && (args.suite === 'hard' || selected.every((c) => hardIds.has(c.id)))
-  const isRegRun = !isFullAllRun && args.suite === 'regression'
-  const effectiveOutDir = !args.explicitOutDir && isFullAllRun
-    ? join(args.outDir, 'full-82')
-    : !args.explicitOutDir && isRegRun
-      ? join(args.outDir, 'regression-58')
-      : !args.explicitOutDir && isNewRun
-        ? join(args.outDir, 'v3-new')
-        : !args.explicitOutDir && isHardRun
-          ? join(args.outDir, 'hard-challenge')
-          : !args.explicitOutDir && isMaterialExtensionRun
-            ? join(args.outDir, 'material-ab')
-            : !args.explicitOutDir && isV2Run
-              ? join(args.outDir, 'v2-core')
-              : args.outDir
-
+  const { suiteTag, tier, outDir: effectiveOutDir } = selectionScope(args)
   const realConfig = args.stubMode ? undefined : resolveRealModelConfigFromEnv(mergeEvalEnvWithLocalFile(process.env))
   const codeRevision = revision()
   const retentionRuns = args.abRetentionList ?? [args.materialRetentionTurns]
   const totalPasses = args.runs * retentionRuns.length
-  const batchStamp = new Date().toISOString().replace(/[:.]/gu, '-').slice(0, 19)
+  const batchStamp = new Date().toISOString().replace(/[:.]/gu, '-').slice(0, 23)
   const batchId = args.runs > 1 ? `batch-${batchStamp}` : undefined
   const abArtifacts: Array<{ retentionTurns?: number; runIndex: number; artifact: EvalRunArtifact }> = []
   let globalPassIdx = 0
@@ -768,27 +965,26 @@ async function main(): Promise<void> {
       }
     }
 
-    const experimentConfig = (args.tier !== undefined || args.suite !== undefined || isFullAllRun || isMaterialExtensionRun || isV2Run || isRegRun || isHardRun || isNewRun || retentionTurns !== undefined || args.compactionSoftTokens !== undefined || args.runs > 1)
-      ? {
-          suiteTag: args.suite ?? (isNewRun ? 'new' : isHardRun ? 'hard' : isMaterialExtensionRun ? 'material-ab' : isV2Run ? 'v2' : 'default'),
-          ...(args.tier === undefined ? {} : { tier: args.tier }),
-          ...(retentionTurns === undefined ? {} : { materialRetentionTurns: retentionTurns }),
-          ...(args.compactionSoftTokens === undefined ? {} : { compactionSoftTokens: args.compactionSoftTokens }),
-          ...(args.runs > 1 ? { runIndex: runIdx, totalRuns: args.runs, batchId } : {}),
-        }
-      : undefined
+    const experimentConfig = {
+      suiteTag,
+      ...(tier === undefined ? {} : { tier }),
+      ...(retentionTurns === undefined ? {} : { materialRetentionTurns: retentionTurns }),
+      ...(args.compactionSoftTokens === undefined ? {} : { compactionSoftTokens: args.compactionSoftTokens }),
+      ...(args.runs > 1 ? { runIndex: runIdx, totalRuns: args.runs, batchId } : {}),
+    }
 
     const artifact: EvalRunArtifact = {
       runId, codeRevision,
-      expectedCaseIds: args.caseIds ?? selected.map(c => c.id),
+      expectedCaseIds: selected.map(c => c.id),
       ...(runIdx > 1 ? { parentRunId: abArtifacts[abArtifacts.length - retentionRuns.length]?.artifact.runId } : {}),
       createdAt: new Date().toISOString(),
       mode: args.stubMode ? 'stub' : 'real',
       providerId: args.stubMode ? 'stub' : realConfig!.providerId,
       modelId: args.stubMode ? 'stub-model' : realConfig!.modelId,
-      excludedHeavy: args.excludeHeavy || args.tier === 'standard' || args.tier === 'fast',
+      excludedHeavy: args.tier !== 'full' && (args.excludeHeavy || args.tier !== undefined),
       results,
-      ...(experimentConfig === undefined ? {} : { experimentConfig }),
+      // v4 摘要已支持 smoke，旧运行文件类型仍只列出三种历史值。
+      experimentConfig: experimentConfig as EvalRunArtifact['experimentConfig'],
     }
 
     const runJsonPath = join(runDir, 'run.json')
@@ -802,16 +998,22 @@ async function main(): Promise<void> {
       ...(base.verdicts === undefined ? {} : { baselineVerdictFile: base.verdicts }),
     })
 
-    writeFileSync(runJsonPath, JSON.stringify(artifact, null, 2), 'utf8')
+    const runJson = JSON.stringify(args.dedupePrompts ? dedupePromptPayloads(artifact) : artifact, null, 2)
+    writeFileSync(runJsonPath, runJson, 'utf8')
+    const batchDir = join(runDir, 'judge-batches')
+    mkdirSync(batchDir, { recursive: true })
+    splitJudgeBatches(judgePacket, args.judgeBatchSize).forEach((batch, i) => {
+      const file = 'batch-' + String(i + 1).padStart(2, '0') + '.json'
+      writeFileSync(join(batchDir, file), JSON.stringify(batch, null, 2))
+    })
     writeFileSync(judgePacketPath, JSON.stringify(judgePacket, null, 2), 'utf8')
     writeFileSync(htmlPath, html, 'utf8')
-    writeFileSync(join(effectiveOutDir, 'latest-run.json'), JSON.stringify(artifact, null, 2), 'utf8')
+    writeFileSync(join(effectiveOutDir, 'latest-run.json'), runJson, 'utf8')
     writeFileSync(join(effectiveOutDir, 'latest-judge-packet.json'), JSON.stringify(judgePacket, null, 2), 'utf8')
     writeFileSync(join(effectiveOutDir, 'latest-report.html'), html, 'utf8')
 
     writeSummary(artifact, runDir, effectiveOutDir, args.noFailOnError)
-    const dashboardRoot = !args.explicitOutDir && (isFullAllRun || isMaterialExtensionRun || isV2Run || isRegRun || isNewRun || isHardRun) ? args.outDir : effectiveOutDir
-    await showDashboard(dashboardRoot, artifact)
+    await showDashboard(args.outDir, artifact)
     const codePassCount = results.filter((r) => r.error === undefined && r.allCodeChecksPassed).length
     const totalCost = results.reduce((sum, r) => sum + r.usage.estimatedCny, 0)
     process.stdout.write([
@@ -894,7 +1096,7 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error) => {
+if (import.meta.main) main().catch((error) => {
   process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
   process.exit(1)
 })

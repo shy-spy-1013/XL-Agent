@@ -193,6 +193,35 @@ function timeoutSignal(signal: AbortSignal | undefined, timeoutMs: number): {
   }
 }
 
+// 中止信号已交给传输层。本地等待也必须能退出，避免适配器忽略中止时占住整个队列。
+async function untilAbort<T>(signal: AbortSignal, start: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted()
+  const request = start()
+  let onAbort: (() => void) | undefined
+  const stopped = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason)
+    if (signal.aborted) onAbort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    return await Promise.race([stopped, request])
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+  }
+}
+
+function fetchUntilAbort(fetchImpl: typeof fetch, url: string, init: RequestInit & { signal: AbortSignal }) {
+  const { signal } = init
+  return untilAbort(signal, async () => {
+    const response = await fetchImpl(url, init)
+    if (signal.aborted) {
+      void response.body?.cancel().catch(() => undefined)
+      signal.throwIfAborted()
+    }
+    return response
+  })
+}
+
 /** 把分块字节拼回一个 buffer（响应体已受 `maxBytes` 约束）。 */
 function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array {
   const merged = new Uint8Array(total)
@@ -210,32 +239,37 @@ function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array 
  * 为什么不直接 `response.text()`：`text()` 会无限读到 EOF，慢流 / 超大包都能把进程拖死；
  * 这里逐块累计，超限立即 `cancel()` 并报错（错误文本不带响应体内容）。
  */
-async function readBodyText(response: Response, maxBytes: number): Promise<string> {
+async function readBodyText(response: Response, maxBytes: number, signal: AbortSignal): Promise<string> {
   const limit = Math.max(1, Math.trunc(maxBytes))
   const body = response.body
   if (body === null) {
-    const text = await response.text()
+    const text = await untilAbort(signal, () => response.text())
     if (new TextEncoder().encode(text).byteLength > limit) {
       throw new SearchProviderError('search/response-too-large', `搜索响应超过 ${limit} 字节上限，已中止读取（防止大包拖垮进程）`, response.status)
     }
     return text
   }
   const reader = body.getReader()
+  const cancel = () => { void reader.cancel().catch(() => undefined) }
+  signal.addEventListener('abort', cancel, { once: true })
   const chunks: Uint8Array[] = []
   let total = 0
   try {
+    if (signal.aborted) cancel()
     for (;;) {
       const { done, value } = await reader.read()
+      signal.throwIfAborted()
       if (done) break
       if (value === undefined) continue
       total += value.byteLength
       if (total > limit) {
-        await reader.cancel().catch(() => undefined)
+        cancel()
         throw new SearchProviderError('search/response-too-large', `搜索响应超过 ${limit} 字节上限，已中止读取（防止大包拖垮进程）`, response.status)
       }
       chunks.push(value)
     }
   } finally {
+    signal.removeEventListener('abort', cancel)
     reader.releaseLock()
   }
   return new TextDecoder('utf-8').decode(concatChunks(chunks, total))
@@ -245,13 +279,13 @@ async function readBodyText(response: Response, maxBytes: number): Promise<strin
 async function readJson(
   response: Response,
   apiKey: string,
-  guard: { timedOut: () => boolean },
+  guard: { signal: AbortSignal; timedOut: () => boolean },
   timeoutMs: number,
   maxBytes: number,
 ): Promise<unknown> {
   let text: string
   try {
-    text = await readBodyText(response, maxBytes)
+    text = await readBodyText(response, maxBytes, guard.signal)
   } catch (error) {
     if (error instanceof SearchProviderError) throw error
     if (guard.timedOut()) {
@@ -261,8 +295,13 @@ async function readJson(
     throw new SearchProviderError('search/body-error', `读取搜索响应失败：${redactErrorDetail(message, apiKey)}`, response.status)
   }
   try {
-    return JSON.parse(text) as unknown
-  } catch {
+    const payload: unknown = JSON.parse(text)
+    if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+      throw new SearchProviderError('search/invalid-json', '搜索服务返回的数据格式无效，请稍后重试', response.status)
+    }
+    return payload
+  } catch (error) {
+    if (error instanceof SearchProviderError) throw error
     throw new SearchProviderError(
       'search/invalid-json',
       `搜索服务返回了非 JSON 内容（HTTP ${response.status}）：${redactErrorDetail(text, apiKey)}`,
@@ -284,7 +323,7 @@ async function assertNoRedirect(response: Response): Promise<void> {
   if (response.status >= 300 && response.status < 400) {
     // P1-1：拦截前安全取消响应体，释放底层连接句柄（取消失败不影响拦截结论）。
     const cancellation = response.body?.cancel?.()
-    if (cancellation !== undefined) await cancellation.catch(() => undefined)
+    if (cancellation !== undefined) void cancellation.catch(() => undefined)
     throw new SearchProviderError(
       'search/unexpected-redirect',
       `外部搜索端点发生非预期重定向（HTTP ${response.status}），已基于安全原则拦截（不跟随、不转发密钥）`,
@@ -307,7 +346,7 @@ async function searchBocha(
   try {
     let response: Response
     try {
-      response = await fetchImpl(url.toString(), {
+      response = await fetchUntilAbort(fetchImpl, url.toString(), {
         method: 'POST',
         headers: {
           authorization: `Bearer ${input.apiKey}`,
@@ -417,7 +456,7 @@ async function searchTavily(
   try {
     let response: Response
     try {
-      response = await fetchImpl(url.toString(), {
+      response = await fetchUntilAbort(fetchImpl, url.toString(), {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -499,7 +538,7 @@ async function searchDeepSeek(
   try {
     let response: Response
     try {
-      response = await fetchImpl(url.toString(), {
+      response = await fetchUntilAbort(fetchImpl, url.toString(), {
         method: 'POST',
         headers: {
           authorization: `Bearer ${input.apiKey}`,

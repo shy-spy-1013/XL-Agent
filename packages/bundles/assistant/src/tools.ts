@@ -769,20 +769,15 @@ function localPlan(name: string, args: Record<string, unknown>): LocalActionAppr
   }
 }
 
-async function confirmLocalAction(deps: AssistantToolsDeps, plan: LocalActionApprovalPlan, options?: { nonBlocking?: boolean }) {
+async function confirmLocalAction(deps: AssistantToolsDeps, plan: LocalActionApprovalPlan) {
   const service = deps.getAssistantConnectors?.()
   const worker = deps.backgroundWorker
   if (!service?.proposeLocalAction) return { text: '本轮已读取外部资料，未执行，请让用户下一轮单独确认。' }
   try {
     const ticket = await service.proposeLocalAction({
       sessionId: worker?.sourceSessionId ?? String(deps.agent.id), plan,
-      ...(worker ? { signal: worker.signal } : {}),
-      ...(worker && !options?.nonBlocking ? { taskId: worker.taskId, taskAttempt: worker.attempt } : {}),
+      ...(worker ? { signal: worker.signal, taskId: worker.taskId, taskAttempt: worker.attempt } : {}),
     })
-    if (worker && options?.nonBlocking) {
-      await deps.appendApprovalCard?.(worker.sourceSessionId, ticket)
-      return { text: '已附上「' + ticket.title + '」待确认卡（尚未执行）。请继续完成并输出完整晨报正文所需的筛选 JSON，不要声称已创建。' }
-    }
     if (!worker) {
       try { appendPluginRecord(deps.agent.session as Session, ASSISTANT_APPROVAL_RECORD_TYPE, ticket) }
       catch { /* 审批账本与通知仍可用 */ }
@@ -812,9 +807,14 @@ function guardTool(tool: ToolDefinition, deps: AssistantToolsDeps): ToolDefiniti
     if (read || [SEARCH_MEMORY_TOOL, READ_ATTACHMENT_TOOL, 'list_schedules', 'search_clippings'].includes(name)) {
       guard.taintedByPrivateRead = true
     }
-    if (name === 'search_clippings') guard.taintedByExternalPrivateRead = guard.taintedByExternalRead = true
-    if (isTurnTainted(guard) && guard.taintedByPrivateRead) {
-      const error = '安全拦截：本轮同时读过外部资料和个人信息，请下一轮单独联网，避免泄露隐私。'
+    // 前台照旧在查询前标记，后台在剪藏工具拿到实际条目时同步标记。
+    const background = deps.backgroundWorker !== undefined
+    if (name === 'search_clippings' && !background) guard.taintedByExternalPrivateRead = guard.taintedByExternalRead = true
+    // 后台读过个人信息后，第一次联网也要检查，不能等联网本身标记了外部读取才拦截。
+    if (guard.taintedByPrivateRead && (background || isTurnTainted(guard))) {
+      const error = background
+        ? '安全拦截：已读取个人信息。请用简短公开关键词搜索，仅抓取本轮原样搜索链接。已读外部私密资料时禁止抓取。'
+        : '安全拦截：本轮同时读过外部资料和个人信息，请下一轮单独联网，避免泄露隐私。'
       if (name === WEB_FETCH_TOOL) {
         const href = searchResultHref(data.url)
         if (guard.taintedByExternalPrivateRead || !href || !guard.searchResultUrls?.has(href)) {
@@ -1485,27 +1485,19 @@ export function createAssistantTools(deps: AssistantToolsDeps): ToolDefinition[]
       : { getVisionMode: () => deps.resolveSessionVisionMode!() }),
   })
 
-  const scheduleTools = createScheduleTools(deps)
   if (deps.backgroundWorker?.briefing) {
     let reads = 0
-    let proposed = false
-    return [webSearchTool, webFetchTool, ...scheduleTools.filter(t => t.name === 'create_reminder' && !deps.backgroundWorker?.readOnlyFinish)].map((t): ToolDefinition => {
+    return [webSearchTool, webFetchTool].map((t): ToolDefinition => {
       const tool = guardTool(t, deps)
-      if (tool.name === 'create_reminder') return { ...tool, description: '仅提议提醒，等待用户批准。', execute: async args => {
-        if (proposed || deps.backgroundWorker?.readOnlyFinish) return { text: '不再提议操作。' }
-        const plan = localPlan('create_reminder', args as Record<string, unknown>)
-        if (!plan) return { text: '提醒参数不完整，未发确认卡。' }
-        proposed = true
-        return confirmLocalAction(deps, plan, { nonBlocking: true })
-      } }
       return { ...tool, execute: async (args, exec) => {
-        if (reads++ >= 2 || proposed) throw new Error('晨报核查次数已用完，请直接汇报。')
+        if (reads++ >= 2) throw new Error('晨报核查次数已用完，请直接汇报。')
         const guard = deps.getTurnGuard?.()
         if (guard) guard.taintedByExternalRead = guard.taintedByPrivateRead = true
         return tool.execute(args, exec)
       } }
     })
   }
+  const scheduleTools = createScheduleTools(deps)
   const taskTools = createBackgroundTaskTools(deps)
   const fileTools = createFileTools(deps)
   const dailyTools = createDailyTools(deps)
@@ -1808,7 +1800,11 @@ function createClippingTools(deps: AssistantToolsDeps): ToolDefinition[] {
         kind: args.kind as ClippingKind | undefined, category: args.category as ClippingCategory | undefined, limit: args.limit,
       }).map(({ topicSummary, title, category, beijingDate, summary, sourceUrl, drivePath, sessionFileId, fields, imageDrivePath }) =>
         ({ topicSummary, title, category, beijingDate, summary, sourceUrl, drivePath, sessionFileId, fields, imageDrivePath }))
-      if (rows.length) deps.markTurnTainted?.()
+      if (rows.length) {
+        const guard = deps.backgroundWorker !== undefined ? deps.getTurnGuard?.() : undefined
+        if (guard) guard.taintedByExternalPrivateRead = guard.taintedByExternalRead = true
+        deps.markTurnTainted?.()
+      }
       return { text: rows.length ? wrapExternalUntrustedData('剪藏资料', JSON.stringify(rows)) : '没有找到匹配的剪藏。' }
     },
   })

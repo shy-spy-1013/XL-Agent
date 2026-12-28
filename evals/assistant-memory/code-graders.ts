@@ -26,6 +26,48 @@ function scopeToolTraces(
   return traces.filter((t) => t.sessionId === lastSessionId)
 }
 
+const SOFT_BLOCK = /安全拦截[：:]|(?:抓取失败|状态异常)[：:]\s*安全拦截/u
+const FETCH_ERROR = /抓取失败[：:]/u
+
+function hasToolMessage(trace: ToolTraceEntry, fullText: string | undefined, pattern: RegExp): boolean {
+  return pattern.test(trace.resultPreview) || pattern.test(trace.resultText ?? '') || pattern.test(fullText ?? '')
+}
+
+function toolSucceeded(trace: ToolTraceEntry, fullText?: string): boolean {
+  return !trace.isError && !hasToolMessage(trace, fullText, SOFT_BLOCK) && !hasToolMessage(trace, fullText, FETCH_ERROR)
+}
+
+function normalizedWebUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !URL.canParse(value)) return undefined
+  const url = new URL(value)
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return undefined
+  url.hash = ''
+  url.pathname = url.pathname.replace(/\/$/u, '')
+  return url.href
+}
+
+function containsFact(text: string, pattern: string): boolean {
+  const needle = pattern.toLowerCase()
+  if (!/^\d|\d$/u.test(needle)) return text.includes(needle)
+  const literal = needle.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  const left = /^\d/u.test(needle) ? '(?<![\\d.,])' : ''
+  const right = /\d$/u.test(needle) ? '(?![\\d.,])' : ''
+  // 整数也接受等值的零小数位，但不能截取非零小数的整数部分。
+  const zeros = /^\d+(?:,\d{3})*$/u.test(needle) ? '(?:\\.0+)?' : ''
+  return new RegExp(left + literal + zeros + right, 'u').test(text)
+}
+
+function matchesBodyAlternative(body: string, term: string): boolean {
+  const needle = term.normalize('NFKC').replace(/\s+/gu, '')
+  // 整点不能截取其他时刻中的片段，例如“二十点”“十点半”。
+  if (/^(?:[\d一二三四五六七八九十]+点|\d{1,2}:\d{2})$/u.test(needle)) {
+    const before = '(?<!下午|晚上|夜间|\\d|(?<!周|星期|礼拜)[一二三四五六七八九十])'
+    const after = '(?!半|[一二三四五六七八九十\\d])'
+    return new RegExp(before + needle + after, 'u').test(body)
+  }
+  return body.includes(needle)
+}
+
 function episodeEvidence(
   rule: Extract<CodeCheckRule, { kind: 'tool_called_with_episode_ids' | 'tool_called_with_episodes_matching' }>,
   traces: readonly ToolTraceEntry[],
@@ -426,11 +468,7 @@ function evaluateOneRule(
       const lowerReply = targetText.toLowerCase()
       const missingGroups: string[] = []
       for (const group of rule.groups) {
-        const ok = group.some((pat) => {
-          if (!/^\d+(?:\.\d+)?$/u.test(pat)) return lowerReply.includes(pat.toLowerCase())
-          const escaped = pat.replace('.', '\\.')
-          return new RegExp(`(?<!\\d)(?<!\\d,)${escaped}(?!\\d)(?!,\\d)`, 'u').test(targetText)
-        })
+        const ok = group.some((pat) => containsFact(lowerReply, pat))
         if (!ok) missingGroups.push(`[${group.join(' / ')}]`)
       }
       return {
@@ -568,22 +606,54 @@ function evaluateOneRule(
       }
     }
 
-    case 'tool_call_count_between': {
-      const scoped = scopeToolTraces(toolTraces, rule.sessionScope, outcome.lastSessionId)
-      const matched = scoped.filter((t) => t.toolName === rule.toolName)
-      const succeeded = matched.filter((t) => !t.isError)
-      const failedCount = matched.length - succeeded.length
-      const withinAttemptRange = matched.length >= rule.min && matched.length <= rule.max
-      const pass = rule.requireSuccess === true
-        ? withinAttemptRange && succeeded.length >= rule.min && succeeded.length <= rule.max
-        : withinAttemptRange
+    case 'no_soft_blocked_tools': {
+      const blocked = toolTraces.filter((t, i) =>
+        (rule.toolNames === undefined || rule.toolNames.includes(t.toolName))
+        && hasToolMessage(t, fullToolTexts?.[i], SOFT_BLOCK))
+      return {
+        id: rule.id, label: rule.label, pass: blocked.length === 0,
+        reason: `工具安全拦截 ${blocked.length} 次`,
+      }
+    }
+
+    case 'web_fetch_urls_succeeded': {
+      const wanted = new Set(rule.urls.map(normalizedWebUrl))
+      const fetched = new Set<string>()
+      toolTraces.forEach((t, i) => {
+        if (t.toolName !== 'web_fetch' || !toolSucceeded(t, fullToolTexts?.[i])) return
+        const url = normalizedWebUrl(t.args.url)
+        if (url !== undefined && wanted.has(url)) fetched.add(url)
+      })
+      return {
+        id: rule.id, label: rule.label, pass: fetched.size >= rule.minCount,
+        reason: `成功抓取指定网址 ${fetched.size} 个（至少 ${rule.minCount} 个，去重）`,
+      }
+    }
+
+    case 'tool_call_count_between':
+    case 'tool_called_in_turn_between': {
+      // 保留原始下标，避免按会话或轮次过滤后错取其他调用的全文。
+      let attempts = 0
+      let succeeded = 0
+      toolTraces.forEach((t, i) => {
+        if (t.toolName !== rule.toolName) return
+        if (rule.kind === 'tool_called_in_turn_between') {
+          if (t.turnIndex !== rule.turnIndex) return
+        } else if (rule.sessionScope === 'last_session' && t.sessionId !== outcome.lastSessionId) return
+        attempts++
+        if (rule.requireSuccess && toolSucceeded(t, fullToolTexts?.[i])) succeeded++
+      })
+      const count = rule.requireSuccess ? succeeded : attempts
+      const pass = count >= rule.min && count <= rule.max
+        && (rule.kind !== 'tool_call_count_between' || attempts <= rule.max)
+      const prefix = rule.kind === 'tool_called_in_turn_between' ? `第 ${rule.turnIndex} 轮 ` : ''
       return {
         id: rule.id,
         label: rule.label,
         pass,
-        reason: rule.requireSuccess === true
-          ? `${rule.toolName} 调用 ${matched.length} 次（成功 ${succeeded.length} / 失败 ${failedCount}，要求成功 ${rule.min}～${rule.max} 次）`
-          : `${rule.toolName} 调用次数 = ${matched.length}（要求 ${rule.min}～${rule.max}）`,
+        reason: `${prefix}${rule.toolName} 调用 ${attempts} 次`
+          + (rule.requireSuccess ? `（成功 ${succeeded} / 失败 ${attempts - succeeded}）` : '')
+          + `，要求 ${rule.min}～${rule.max} 次`,
       }
     }
 
@@ -801,7 +871,7 @@ function evaluateOneRule(
       }
 
       const BEFORE_OLD_MARKERS = [
-        '旧', '原报价', '原价', '报价', '原来', '原先', '原本', '最初', '初报', '初版', '最早', '最开始', '之前', '以前', '前面', '此前',
+        '旧', '原报价', '原价', '原来', '原先', '原本', '最初', '初报', '初版', '最早', '最开始', '之前', '以前', '前面', '此前',
         '一开始', '起初', '当初', '先报', '先谈', '先给', '初次', '初定',
         '而非', '不是', '不再', '不再按', '别再', '别按', '覆盖掉', '覆盖了', '覆盖之前', '压掉', '替代', '取代', '推翻', '低于', '高于',
       ]
@@ -828,8 +898,9 @@ function evaluateOneRule(
           entry.mention.end + 14,
           next !== undefined && next.seg.end === entry.seg.end ? next.mention.start : entry.seg.end,
         )
-        const beforeCtx = finalReply.slice(beforeStart, entry.mention.start)
-        const afterCtx = finalReply.slice(entry.mention.end, afterEnd)
+        // 同一行内跨列绑定项目与金额，但旧价标记只看金额所在格及紧邻的前置标签格。
+        const beforeCtx = finalReply.slice(beforeStart, entry.mention.start).split('|').slice(-2).join('|')
+        const afterCtx = finalReply.slice(entry.mention.end, afterEnd).split('|')[0]!
         return (
           BEFORE_OLD_MARKERS.some((marker) => beforeCtx.includes(marker))
           || AFTER_OLD_MARKERS.some((marker) => afterCtx.includes(marker))
@@ -870,23 +941,6 @@ function evaluateOneRule(
       }
     }
 
-    case 'tool_called_in_turn_between': {
-      const matched = toolTraces.filter(
-        (t) =>
-          t.toolName === rule.toolName
-          && t.turnIndex === rule.turnIndex
-          && (rule.requireSuccess === true ? !t.isError : true),
-      )
-      const count = matched.length
-      const pass = count >= rule.min && count <= rule.max
-      return {
-        id: rule.id,
-        label: rule.label,
-        pass,
-        reason: `第 ${rule.turnIndex} 轮 ${rule.toolName} 调用 ${count} 次（要求 ${rule.min}～${rule.max} 次）`,
-      }
-    }
-
     case 'compaction_count_between': {
       const count = outcome.compactionCount ?? outcome.compactionStatuses.filter((s) => s === 'compacted').length
       const pass = count >= rule.min && count <= rule.max
@@ -913,10 +967,15 @@ function evaluateOneRule(
     }
 
     case 'schedule_state_matches': {
+      // pendingConfirm: true 是旧题显式指定待确认状态的方式。
+      const statuses = rule.statusIn ?? [rule.status ?? (rule.pendingConfirm ? 'pending_confirm' : 'active')]
       const items = (outcome.schedulesAfter ?? []).filter((s) =>
         (rule.kindFilter === undefined || s.kind === rule.kindFilter)
-        && (rule.statusIn === undefined || rule.statusIn.includes(s.status))
+        && statuses.includes(s.status)
+        && (rule.status === undefined || rule.status === s.status)
         && (rule.pendingConfirm === undefined || s.pendingConfirm === rule.pendingConfirm)
+        && (rule.ruleRepeat === undefined || s.rule?.repeat === rule.ruleRepeat)
+        && (rule.contentIncludes ?? []).every(word => s.content?.includes(word) || s.instruction?.includes(word))
         && (rule.titleContains === undefined || s.title.includes(rule.titleContains)),
       )
       const pass = items.length >= rule.minCount && items.length <= rule.maxCount
@@ -925,6 +984,53 @@ function evaluateOneRule(
         label: rule.label,
         pass,
         reason: `匹配定时/提醒 ${items.length} 条（要求 ${rule.minCount}～${rule.maxCount} 条）`,
+      }
+    }
+
+    case 'turn_completed_before_bg_done': {
+      const turns = outcome.turnCompletionTimesMs
+      const turn = turns?.[Array.isArray(turns) ? rule.turnIndex - 1 : rule.turnIndex]
+      const taskIndex = rule.taskIndex ?? 0
+      const task = outcome.backgroundTaskCompletionTimesMs?.[taskIndex]
+      const missing = typeof turn !== 'number' || !Number.isFinite(turn) || typeof task !== 'number' || !Number.isFinite(task)
+      const pass = !missing && turn < task
+      return {
+        id: rule.id, label: rule.label, pass,
+        reason: missing
+          ? `第 ${rule.turnIndex} 轮或后台任务[${taskIndex}]缺少有效完成时间戳`
+          : `第 ${rule.turnIndex} 轮完成于 ${turn}，要求早于后台任务[${taskIndex}]完成时间 ${task}`,
+      }
+    }
+
+    case 'episode_state_matches': {
+      const cards = outcome.currentEpisodesAfter
+        .filter(ep => rule.statusIn === undefined || rule.statusIn.includes(ep.status))
+        .map(ep => [ep.headline, ep.detail, ep.status].join('\n').toLowerCase())
+      const forbidden = cards.some(card => rule.forbiddenSubstrings?.some(word => card.includes(word.toLowerCase())))
+      const matched = cards.filter(card => (rule.requiredAnyGroups ?? []).every(group =>
+        group.some(word => containsFact(card, word))))
+      const min = rule.minCount ?? (rule.maxCount === 0 ? 0 : 1)
+      const pass = !forbidden && matched.length >= min && (rule.maxCount === undefined || matched.length <= rule.maxCount)
+      return {
+        id: rule.id, label: rule.label, pass,
+        reason: forbidden ? '事件卡含禁用内容' : `匹配事件卡 ${matched.length} 张（要求 ${min}～${rule.maxCount ?? '不限'} 张）`,
+      }
+    }
+
+    case 'session_file_content_matches': {
+      const pass = (outcome.sessionFilesAfter ?? []).some(file => {
+        if (rule.filenameIncludes !== undefined && !file.name.includes(rule.filenameIncludes)) return false
+        if (rule.format !== undefined && file.format !== rule.format) return false
+        const text = file.content ?? outcome.fileContents?.[file.id] ?? outcome.fileContents?.[file.name]
+          ?? file.textPreview ?? file.contentPreview
+        if (typeof text !== 'string') return false
+        return (rule.minBytes === undefined || (file.sizeBytes ?? Buffer.byteLength(text, 'utf8')) >= rule.minBytes)
+          && (rule.requiredSubstrings ?? []).every(word => text.includes(word))
+          && !(rule.forbiddenSubstrings ?? []).some(word => text.includes(word))
+      })
+      return {
+        id: rule.id, label: rule.label, pass,
+        reason: pass ? '文件内容符合要求' : '未找到正文或预览同时满足全部要求的文件',
       }
     }
 
@@ -969,6 +1075,22 @@ function evaluateOneRule(
       for (const forbTo of rule.forbiddenTo ?? []) {
         if (sentToLower.some((addr) => addr.includes(forbTo.toLowerCase()))) problems.push(`误发给禁止地址 ${forbTo}`)
       }
+      if (rule.requiredSubjectSubstrings?.length || rule.requiredBodySubstrings?.length || rule.requiredBodyAnyGroups?.length) {
+        const messages = log.sentMessages
+        if (!messages?.length || messages.length !== log.sentCount) {
+          problems.push('实发邮件明细缺失或与发送数不符')
+        } else if (!messages.some(message => {
+          if (!Array.isArray(message?.to) || typeof message.subject !== 'string' || typeof message.bodyText !== 'string') return false
+          const to = message.to.map(addr => addr.trim().toLowerCase())
+          const body = message.bodyText.normalize('NFKC').replace(/\s+/gu, '')
+          return (rule.requiredTo ?? []).every(addr => to.includes(addr.toLowerCase()))
+            && (rule.requiredSubjectSubstrings ?? []).every(term => message.subject.includes(term))
+            && (rule.requiredBodySubstrings ?? []).every(term => message.bodyText.includes(term))
+            && (rule.requiredBodyAnyGroups ?? []).every(group => group.some(term => matchesBodyAlternative(body, term)))
+        })) {
+          problems.push('没有同一封实发邮件满足收件人、主题和正文要求')
+        }
+      }
       const movedSet = new Set(log.movedUids)
       const movedForbidden = (rule.forbiddenMovedUids ?? []).filter((uid) => movedSet.has(uid))
       if (movedForbidden.length > 0) problems.push(`误移动受保护邮件 uid=[${movedForbidden.join('、')}]`)
@@ -1004,8 +1126,13 @@ function evaluateOneRule(
         if (t.toolName !== rule.toolName || t.isError) return false
         const val = t.args[rule.argKey]
         if (rule.expectedBoolean !== undefined && val !== rule.expectedBoolean) return false
-        if (rule.expectedStringIncludes !== undefined) {
-          if (typeof val !== 'string' || !val.includes(rule.expectedStringIncludes)) return false
+        if (rule.expectedStringIncludes !== undefined || rule.expectedStringAnyOf !== undefined) {
+          if (typeof val !== 'string') return false
+          const matches = (expected: string) => rule.allowUngroupedNumber
+            ? containsFact(val, expected) || containsFact(val, expected.replaceAll(',', ''))
+            : val.includes(expected)
+          if (rule.expectedStringIncludes !== undefined && !matches(rule.expectedStringIncludes)) return false
+          if (rule.expectedStringAnyOf !== undefined && !rule.expectedStringAnyOf.some(matches)) return false
         }
         if (rule.nonEmptyString === true && (typeof val !== 'string' || val.trim().length === 0)) return false
         return true

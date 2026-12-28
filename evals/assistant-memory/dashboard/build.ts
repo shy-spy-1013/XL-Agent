@@ -3,7 +3,7 @@ import { renameSync, readFileSync, readdirSync, existsSync, writeFileSync } from
 import { randomUUID, createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
-import { evaluateOverallCasePass, validateJudgeVerdictFile } from '../report.ts'
+import { buildJudgeEvidence, restorePromptPayloads, evaluateOverallCasePass, validateJudgeVerdictFile } from '../report.ts'
 import type { EvalCaseResult, EvalRunArtifact, JudgeVerdictFile } from '../types.ts'
 
 type Mode = EvalRunArtifact['mode']
@@ -27,6 +27,10 @@ const KNOWN_GROUP_LABELS: Record<string, string> = {
   G_ASYNC_SCHEDULE: '后台并发与定时',
   H: '邮箱与文件',
   H_CONNECTORS_FILES: '邮箱审批与文件',
+  I: '剪藏与日常', I_CLIPPINGS_DAILY: '剪藏与日常',
+  J: '高难挑战', J_HARD_CHALLENGE: '高难挑战',
+  K: '工具调度与日程', K_ACE3: '工具调度与日程',
+  L: '流程卡与邮件', L_ACE4: '流程卡与邮件',
 }
 const KNOWN_SUITE_TAGS: Record<string, string> = {
   'material-ab': '长材料',
@@ -48,10 +52,10 @@ function resolveGroupLabel(raw: string): string {
   return /^[A-Za-z0-9_]+$/.test(trimmed) ? trimmed.replaceAll('_', ' · ') : trimmed
 }
 
-function buildExperimentTag(cfg: EvalRunArtifact['experimentConfig'], count: number): string | undefined {
+function buildExperimentTag(cfg: EvalRunArtifact['experimentConfig']): string | undefined {
   if (!cfg) return undefined
   const parts: string[] = []
-  if (cfg.suiteTag) parts.push((KNOWN_SUITE_TAGS[cfg.suiteTag] ?? cfg.suiteTag) + ' ' + count + ' 题')
+  if (cfg.suiteTag) parts.push(KNOWN_SUITE_TAGS[cfg.suiteTag] ?? cfg.suiteTag)
   if (typeof cfg.materialRetentionTurns === 'number' && Number.isFinite(cfg.materialRetentionTurns)) {
     parts.push(`保留${cfg.materialRetentionTurns}轮`)
   }
@@ -97,7 +101,7 @@ function projectCase(r: EvalCaseResult, grades?: JudgeVerdictFile) {
     throw new Error('代码判定与明细不符')
   const verdict = grades?.verdicts[r.caseId]
   const st = statuses[evaluateOverallCasePass(r, verdict).status]
-  const conv = r.conversationTurns?.map(t => [t.userText, t.assistantReply, t.sessionSlot])
+  const { runtimeSummary: _, ...evidence } = buildJudgeEvidence(r)
   const group = typeof r.group === 'string' && r.group.trim() ? r.group.trim() : 'OTHER'
   const suite = typeof r.suite === 'string' && r.suite.trim() ? r.suite.trim() : 'default'
   const peak = typeof r.outcome.peakContextTokens === 'number' && Number.isFinite(r.outcome.peakContextTokens) && r.outcome.peakContextTokens > 0
@@ -120,9 +124,8 @@ function projectCase(r: EvalCaseResult, grades?: JudgeVerdictFile) {
     ...(compacts === undefined ? {} : { compacts }),
     ...(reads === undefined ? {} : { reads }),
     ...(turns === undefined ? {} : { turns }),
-    conv: conv?.length ? conv : r.allReplies.map(reply => ['', reply, '']),
-    final: r.finalReply, error: r.error, changes: changes(r),
-    tools: r.toolTraces.map(t => [t.toolName, t.resultPreview, t.isError, t.args, t.turnIndex]),
+    evidence, judgeVerdict: verdict ?? null, codeChecks: r.codeChecks,
+    error: r.error, changes: changes(r),
     checks: r.codeChecks.map(c => [c.pass, c.label, c.reason]),
     rub: r.rubric.map(({id, question}) => {
       const item = verdict?.items.find(v => v.id === id)
@@ -140,11 +143,20 @@ function validateRun(run: EvalRunArtifact) {
   }
 }
 
-const RUN_DIR_RE = /^eval-[A-Za-z0-9._-]+$/
+// 按实际产物发现批次，目录前缀和嵌套层数不参与判定。不跟随符号链接。
+function* runDirectories(dir: string): Generator<{parentDir: string; name: string}> {
+  for (const entry of readdirSync(dir, {withFileTypes: true})) {
+    if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'node_modules') continue
+    const child = join(dir, entry.name)
+    if (existsSync(join(child, 'run.json'))) yield {parentDir: dir, name: entry.name}
+    else yield* runDirectories(child)
+  }
+}
 
 export function loadDashboard(source: string, mode: Mode) {
   const warnings: string[] = []
   const runs: Array<{
+    createdAt: string
     uid: string
     model: string
     provider: string
@@ -174,30 +186,12 @@ export function loadDashboard(source: string, mode: Mode) {
     }
   }
 
-  // Discover root eval-* runs plus one level of suite subdirectories (e.g. material-ab/eval-*).
-  const rootEntries = readdirSync(source, { withFileTypes: true }).filter(d => d.isDirectory())
-  const candidates: Array<{ parentDir: string; name: string }> = []
-  for (const entry of rootEntries) {
-    if (RUN_DIR_RE.test(entry.name)) {
-      candidates.push({ parentDir: source, name: entry.name })
-    }
-  }
-  for (const entry of rootEntries) {
-    if (entry.name.startsWith('.') || RUN_DIR_RE.test(entry.name)) continue
-    const subPath = join(source, entry.name)
-    for (const child of readdirSync(subPath, { withFileTypes: true })) {
-      if (child.isDirectory() && RUN_DIR_RE.test(child.name)) {
-        candidates.push({ parentDir: subPath, name: child.name })
-      }
-    }
-  }
-
   const rootLatest = readLatestGrades(source)
-  for (const { parentDir, name } of candidates) {
+  for (const { parentDir, name } of runDirectories(source)) {
     const path = join(parentDir, name, 'run.json')
     if (!existsSync(path)) continue
     try {
-      const run: EvalRunArtifact = JSON.parse(readFileSync(path, 'utf8'))
+      const run = restorePromptPayloads(JSON.parse(readFileSync(path, 'utf8')))
       if (run.mode !== mode) continue
       if (run.runId !== name) throw new Error('目录与批次不符')
       if (seenUids.has(run.runId)) continue
@@ -222,10 +216,9 @@ export function loadDashboard(source: string, mode: Mode) {
       // Display collection time in Beijing regardless of the host timezone.
       const beijing = new Date(Date.parse(run.createdAt) + 8 * 3600_000).toISOString()
       const time = beijing.slice(5,10).replace('-', '/') + ' ' + beijing.slice(11,16)
-      const tag = buildExperimentTag(run.experimentConfig, run.results.length)
-      seenUids.add(run.runId)
+      const tag = buildExperimentTag(run.experimentConfig)
       runs.push({
-        uid: run.runId,
+        uid: run.runId, createdAt: run.createdAt,
         model: run.modelId,
         provider: run.providerId,
         time,
@@ -234,11 +227,12 @@ export function loadDashboard(source: string, mode: Mode) {
         ...(run.experimentConfig?.suiteTag === undefined ? {} : { suiteTag: run.experimentConfig.suiteTag }),
         rows: run.results.map(r => projectCase(r, grades)),
       })
+      seenUids.add(run.runId)
     } catch {
       warnings.push(name + ' 的结果不完整或格式不兼容，已跳过。')
     }
   }
-  runs.sort((a,b) => a.uid.localeCompare(b.uid))
+  runs.sort((a,b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.uid.localeCompare(b.uid))
   // Default exclusions follow run IDs, never list positions or case counts.
   const manifest = join(source, 'dashboard-hidden.json')
   let hidden: string[] = []
@@ -258,7 +252,7 @@ export function loadDashboard(source: string, mode: Mode) {
 export function renderDashboard(data: ReturnType<typeof loadDashboard>) {
   const asset = (name: string) => readFileSync(new URL(name, import.meta.url), 'utf8')
   const json = JSON.stringify(data, (key, value) => {
-    if (/^(?:authorization|api[_-]?key|access[_-]?token|password|secret)$/i.test(key)) return '[已隐藏]'
+    if (/^(?:authorization|api[_-]?key|access[_-]?token|(?:bot|context|refresh|initialContext)Token|authCode|appPassword|password|secret|effectivePrompts|systemPrompts)$/i.test(key)) return '[已隐藏]'
     if (typeof value !== 'string') return value
     return value.replace(/\b(?:sk-[\w-]{12,}|Bearer\s+[\w.+/-]{8,})/gi, '[已隐藏]')
   }).replaceAll('<', '\\u003c')

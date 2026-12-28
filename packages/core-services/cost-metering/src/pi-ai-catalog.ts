@@ -315,3 +315,22 @@ export function buildEffectivePriceTable(
   }
   return merged
 }
+
+/**
+ * 请求预占只查账本、本次请求和在途预占涉及的模型。
+ * 每次都用最新配置合并，沿用完整表的渠道、汇率、别名与包月处理。
+ */
+export function buildUsagePriceTable(
+  customPrices: ExtendedPriceTable,
+  models: readonly { providerId: string; modelId: string }[],
+  usdToCnyRate?: number,
+  officialCatalog: OfficialPriceCatalog = loadPiAiPriceCatalog(),
+): PriceTable {
+  const selected = new Map<string, OfficialModelCatalogEntry>()
+  const needed = new Set(models.map(model => modelPriceKey(model.providerId, model.modelId)))
+  for (const key of needed) {
+    const entry = officialCatalog.get(key)
+    if (entry) selected.set(key, entry)
+  }
+  return buildEffectivePriceTable(customPrices, selected, usdToCnyRate, models)
+}

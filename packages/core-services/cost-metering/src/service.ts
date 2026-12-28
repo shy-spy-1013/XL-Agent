@@ -128,6 +128,19 @@ export class CostMeteringService {
     return resolveModelPricing(providerId, modelId, cfg.prices as ExtendedPriceTable, this.officialCatalog)
   }
 
+  /** 仅在本次同步汇总中复用基础单价，分时价仍按每条用量的时间戳计算。 */
+  private snapshotPriceLookup() {
+    const prices = new Map<string, ModelPriceInfo>()
+    return (provider: string, model: string) => {
+      const key = JSON.stringify([provider, model])
+      const cached = prices.get(key)
+      if (cached) return cached
+      const price = this.resolveModelPricing(provider, model)
+      prices.set(key, price)
+      return price
+    }
+  }
+
   buildEffectivePriceTable(customPrices?: ExtendedPriceTable): PriceTable {
     const prices = customPrices ?? (this.deps.getGuardrailConfig().prices as ExtendedPriceTable)
     return buildEffectivePriceTable(prices, this.officialCatalog, this.getUsdToCnyRate())
@@ -149,7 +162,7 @@ export class CostMeteringService {
       yearMonth: window.currentMonthYearMonth,
       budgetCny,
       monthBuckets,
-      resolvePrice: resolvePriceOverride ?? ((p, m) => this.resolveModelPricing(p, m)),
+      resolvePrice: resolvePriceOverride ?? this.snapshotPriceLookup(),
       usdToCnyRate: this.getUsdToCnyRate(),
     })
   }
@@ -189,7 +202,7 @@ export class CostMeteringService {
       configuredModels,
       customPrices: cfg.prices as ExtendedPriceTable,
       officialCatalog: this.officialCatalog,
-      resolvePrice: (p, m) => this.resolveModelPricing(p, m),
+      resolvePrice: this.snapshotPriceLookup(),
       resolveModelName: (p, m) =>
         this.deps.resolveModelName?.(p, m)
         ?? this.officialCatalog.get(`${p.toLowerCase()}/${m}`)?.name
@@ -289,8 +302,9 @@ export class CostMeteringService {
       ?? '未选择模型'
     )
 
+    const resolvePrice = this.snapshotPriceLookup()
     const activePricing = providerId !== null && modelId !== null
-      ? this.resolveModelPricing(providerId, modelId)
+      ? resolvePrice(providerId, modelId)
       : {
           providerId: '',
           modelId: '',
@@ -339,7 +353,7 @@ export class CostMeteringService {
     const rate = this.getUsdToCnyRate()
     const aggregated = aggregateSessionUsage({
       rows,
-      resolvePrice: (p, m) => this.resolveModelPricing(p, m),
+      resolvePrice,
       resolveModelName: (p, m) =>
         this.deps.resolveModelName?.(p, m)
         ?? this.officialCatalog.get(`${p.toLowerCase()}/${m}`)?.name

@@ -2652,21 +2652,40 @@ export class EventBusService extends TypertRemoteService {
 
   async *follow(topic?: string, signal?: AbortSignal): AsyncGenerator<FollowFrame> {
     const resolved = this.resolveTopic(topic, 'bus/follow')
+    if (signal?.aborted) return
     const queue: FrameQueue = this.bridge.open(resolved)
+    let stopped = false
+    let stopWaiting: (() => void) | undefined
     const stop = (): void => {
-      queue.close()
+      if (stopped) return
+      stopped = true
+      this.bridge.close(resolved, queue)
+      stopWaiting?.()
     }
     try {
       signal?.addEventListener('abort', stop, { once: true })
       // 若同时被快照包含，客户端按 seq <= lastSeq 去重（apply-frame 的既有纪律）。
       const sessionId = sessionIdOf(resolved)
-      if (sessionId !== undefined) await this.settle(sessionId)
+      if (sessionId !== undefined) {
+        if (signal === undefined) await this.settle(sessionId)
+        else {
+          // 只结束这次订阅的等待。持久化仍独立完成，迟到的拒绝也有接收方。
+          const cancelled = new Promise<void>(resolve => { stopWaiting = resolve })
+          await Promise.race([this.settle(sessionId), cancelled])
+          stopWaiting = undefined
+        }
+      }
+      if (stopped) return
       yield this.bridge.snapshot(resolved)
-      for await (const frame of queue) yield frame
+      if (stopped) return
+      for await (const frame of queue) {
+        if (stopped) return
+        yield frame
+      }
     } finally {
       signal?.removeEventListener('abort', stop)
-      // 客户端断开 / 取消 / 出错都从这里收尾：follower 集合不留悬挂引用。
-      this.bridge.close(resolved, queue)
+      // 取消时立即解除订阅，正常退出和异常路径也执行同一份清理。
+      stop()
     }
   }
 

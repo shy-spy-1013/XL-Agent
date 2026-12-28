@@ -160,6 +160,7 @@ export function createSessionStore(overrides: Partial<SessionStoreDeps> = {}) {
   let timer: ReturnType<typeof setTimeout> | undefined
   let bootstrapped = false
   let listRequest: AbortController | undefined
+  let searchRequest: AbortController | undefined
 
   const clearTimer = (): void => {
     if (timer !== undefined) {
@@ -293,11 +294,7 @@ export function createSessionStore(overrides: Partial<SessionStoreDeps> = {}) {
           applyList(outcome.value)
           return true
         } catch {
-          if (controller.signal.aborted) {
-            if (listRequest === controller) listRequest = undefined
-            set({ loading: false })
-            return false
-          }
+          // 迟到的旧请求不能清除新请求的加载态。
           if (listRequest !== controller) return false
           set({ loading: false })
           return fail('client/offline', '会话列表读取失败：服务不可达')
@@ -408,17 +405,20 @@ export function createSessionStore(overrides: Partial<SessionStoreDeps> = {}) {
           return true
         }
         const forEpoch = ++epoch
+        const previousList = listRequest
+        listRequest = undefined
         // 1) 先记目标（后续帧据此校验；旧代 epoch 已作废）。
         set({
           currentSessionId: sessionId,
           currentTopic: topic,
+          loading: false,
           switching: true,
           error: null,
           restoreNotice: null,
           loadError: null,
         })
         // 2) 停旧订阅 + abort 在途（列表 / 命令），再清视图；顺序与契约 §2.2 一致。
-        listRequest?.abort()
+        previousList?.abort()
         deps.stopStream()
         deps.abortInFlight()
         clearTimer()
@@ -464,14 +464,21 @@ export function createSessionStore(overrides: Partial<SessionStoreDeps> = {}) {
       },
 
       async search(query) {
+        searchRequest?.abort()
+        searchRequest = undefined
         const text = query.trim()
         if (text.length === 0) {
           set({ searchResult: { query: '', hits: [], sessions: [] }, searching: false })
           return null
         }
+        const controller = new AbortController()
+        searchRequest = controller
         set({ searching: true })
         try {
-          const outcome = await deps.rpc<SessionSearchResponse>('bus/sessionSearch', { query: text })
+          const outcome = await deps.rpc<SessionSearchResponse>(
+            'bus/sessionSearch', { query: text }, { signal: controller.signal },
+          )
+          if (searchRequest !== controller) return null
           if (!outcome.ok) {
             set({ searching: false })
             fail(outcome.error?.code ?? `bus/sessionSearch-http-${outcome.status}`, outcome.error?.message ?? '搜索失败')
@@ -485,14 +492,19 @@ export function createSessionStore(overrides: Partial<SessionStoreDeps> = {}) {
           set({ searchResult: outcome.value, searching: false, error: null })
           return outcome.value
         } catch {
+          if (searchRequest !== controller) return null
           set({ searching: false })
           fail('client/offline', '搜索失败：服务不可达')
           return null
+        } finally {
+          if (searchRequest === controller) searchRequest = undefined
         }
       },
 
       clearSearch() {
-        set({ searchResult: null })
+        searchRequest?.abort()
+        searchRequest = undefined
+        set({ searchResult: null, searching: false })
       },
 
       clearRestoreNotice() {

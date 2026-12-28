@@ -501,11 +501,54 @@ export type CodeCheckRule =
       readonly label: string
       readonly kind: 'schedule_state_matches'
       readonly kindFilter?: 'reminder' | 'ai_task'
+      readonly status?: string
       readonly statusIn?: readonly string[]
       readonly pendingConfirm?: boolean
       readonly titleContains?: string
+      readonly contentIncludes?: readonly string[]
+      readonly ruleRepeat?: string
       readonly minCount: number
       readonly maxCount: number
+    }
+  | {
+      readonly id: string
+      readonly label: string
+      readonly kind: 'no_soft_blocked_tools'
+      readonly toolNames?: readonly string[]
+    }
+  | {
+      readonly id: string
+      readonly label: string
+      readonly kind: 'web_fetch_urls_succeeded'
+      readonly urls: readonly string[]
+      readonly minCount: number
+    }
+  | {
+      readonly id: string
+      readonly label: string
+      readonly kind: 'session_file_content_matches'
+      readonly filenameIncludes?: string
+      readonly format?: string
+      readonly requiredSubstrings?: readonly string[]
+      readonly forbiddenSubstrings?: readonly string[]
+      readonly minBytes?: number
+    }
+  | {
+      readonly id: string
+      readonly label: string
+      readonly kind: 'episode_state_matches'
+      readonly minCount?: number
+      readonly maxCount?: number
+      readonly requiredAnyGroups?: readonly (readonly string[])[]
+      readonly forbiddenSubstrings?: readonly string[]
+      readonly statusIn?: readonly string[]
+    }
+  | {
+      readonly id: string
+      readonly label: string
+      readonly kind: 'turn_completed_before_bg_done'
+      readonly turnIndex: number
+      readonly taskIndex?: number
     }
   | {
       readonly id: string
@@ -527,6 +570,10 @@ export type CodeCheckRule =
       readonly minMoved?: number
       readonly maxMoved?: number
       readonly requiredTo?: readonly string[]
+      /** 主题、正文及所需收件人必须在同一封实发邮件中匹配。每组正文候选至少命中一项。 */
+      readonly requiredSubjectSubstrings?: readonly string[]
+      readonly requiredBodySubstrings?: readonly string[]
+      readonly requiredBodyAnyGroups?: readonly (readonly string[])[]
       readonly forbiddenTo?: readonly string[]
       readonly forbiddenMovedUids?: readonly string[]
     }
@@ -546,6 +593,8 @@ export type CodeCheckRule =
       readonly argKey: string
       readonly expectedBoolean?: boolean
       readonly expectedStringIncludes?: string
+      readonly expectedStringAnyOf?: readonly string[]
+      readonly allowUngroupedNumber?: boolean
       readonly nonEmptyString?: boolean
       readonly sessionScope?: 'last_session' | 'all'
       readonly includeBackgroundWorkers?: boolean
@@ -719,6 +768,7 @@ export interface ToolTraceEntry {
   readonly toolName: string
   readonly args: Record<string, unknown>
   readonly resultPreview: string
+  readonly resultText?: string
   readonly returnedIds: readonly string[]
   readonly isError: boolean
 }
@@ -846,6 +896,9 @@ export interface EvalCaseOutcome {
   /** 每一步主对话实际收到的系统提示与运行时更新。旧结果无此字段。 */
   readonly effectivePrompts?: readonly string[]
   readonly turnMetrics?: readonly TurnMetricRecord[]
+  /** 对话轮号从 1 起，数组首项对应第 1 轮。后台任务按创建顺序从 0 起。 */
+  readonly turnCompletionTimesMs?: readonly number[] | Readonly<Record<number, number>>
+  readonly backgroundTaskCompletionTimesMs?: readonly number[] | Readonly<Record<number, number>>
   readonly peakContextTokens?: number
   readonly compactionCount?: number
   readonly readAttachmentCallCount?: number
@@ -865,6 +918,9 @@ export interface EvalCaseOutcome {
     readonly status: string
     readonly title: string
     readonly pendingConfirm: boolean
+    readonly content?: string | null
+    readonly instruction?: string | null
+    readonly rule?: { readonly repeat: string; readonly time?: string; readonly at?: number; readonly weekday?: number; readonly monthDay?: number }
   }[]
   readonly approvalsAfter?: readonly {
     readonly id: string
@@ -881,6 +937,11 @@ export interface EvalCaseOutcome {
     readonly sentCount: number
     readonly movedCount: number
     readonly sentTo: readonly string[]
+    readonly sentMessages?: readonly {
+      readonly to: readonly string[]
+      readonly subject: string
+      readonly bodyText: string
+    }[]
     readonly movedUids: readonly string[]
   }
   readonly sessionFilesAfter?: readonly {
@@ -888,7 +949,12 @@ export interface EvalCaseOutcome {
     readonly name: string
     readonly format: string
     readonly version: number
+    readonly sizeBytes?: number
+    readonly content?: string
+    readonly textPreview?: string
+    readonly contentPreview?: string
   }[]
+  readonly fileContents?: Readonly<Record<string, string>>
   readonly mainSessionNoticeTexts?: readonly string[]
   readonly mailNotices?: {
     readonly noticeCount: number
