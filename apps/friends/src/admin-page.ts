@@ -121,7 +121,8 @@ function button(text,testid,fn){const b=document.createElement('button');b.class
   try{await fn()}catch(e){toast(e.message)}finally{b.removeAttribute('aria-busy')}
 };return b}
 async function load(){try{const j=await api('friends');$('loadErr').textContent='';render(j)}catch(e){$('loadErr').textContent=e.message}}
-function render(j){const left=j.maxFriends-j.seats;$('summary').textContent='本月朋友合计 ¥'+j.totalSpentCny.toFixed(2)+' · 还可邀请 '+left+' 人（上限 '+j.maxFriends+'）';
+function fmtCny(v){if(!Number.isFinite(v)||v<=0)return '¥0.00';if(v<0.01)return '< ¥0.01';return '¥'+v.toFixed(2)}
+function render(j){const left=j.maxFriends-j.seats;$('summary').textContent='本月朋友合计 '+fmtCny(j.totalSpentCny)+' · 还可邀请 '+left+' 人（上限 '+j.maxFriends+'）';
 $('inviteBtn').disabled=left<=0;$('inviteBtn').title=left<=0?'已满 '+j.maxFriends+' 人，先停用或撤回再邀请':'';
 const panel=$('panel');
 const previous=document.activeElement;
@@ -135,7 +136,7 @@ for(const f of j.friends){const tr=document.createElement('tr');tr.setAttribute(
 const name=cell(f.label);if(f.username){const s=document.createElement('div');s.className='s';s.style.margin='0';s.textContent='@'+f.username;name.appendChild(s)}tr.appendChild(name);
 const over=(f.capCny!==null&&f.spentCny>=f.capCny)||(f.capTurns!==null&&f.usedTurns>=f.capTurns);const key=f.status==='active'&&over?'over':f.status;const st=document.createElement('td');const tag=document.createElement('span');tag.className='tag '+STATUS[key][1];tag.textContent=STATUS[key][0];tag.setAttribute('data-testid','admin-friend-status');st.appendChild(tag);
 if(f.engine==='failed'){const w=document.createElement('div');w.className='err';w.style.margin='2px 0 0';w.textContent='晓灵启动失败，会自动重试';st.appendChild(w)}tr.appendChild(st);
-const turnsText=f.status==='invited'?'—':f.usedTurns+' / '+(f.capTurns===null?'不限':f.capTurns+' 轮');const moneyText=f.status==='invited'?'—':'¥'+f.spentCny.toFixed(2)+' / '+(f.capCny===null?'不限':'¥'+f.capCny);
+const turnsText=f.status==='invited'?'—':f.usedTurns+' / '+(f.capTurns===null?'不限':f.capTurns+' 轮');const moneyText=f.status==='invited'?'—':fmtCny(f.spentCny)+' / '+(f.capCny===null?'不限':'¥'+f.capCny);
 const tc=cell(turnsText);tc.setAttribute('data-testid','admin-friend-turns');tr.appendChild(tc);tr.appendChild(cell(moneyText));tr.appendChild(cell(ago(f.lastSeenAt)));
 const acts=document.createElement('td');const box=document.createElement('div');box.className='acts';
 if(f.status==='invited'){box.append(button('重发链接','admin-reissue',async()=>{const r=await api('friends/'+f.id+'/reissue',{});showLink(r.inviteUrl)}),button('撤回','admin-revoke',async()=>{await api('friends/'+f.id+'/revoke',{});toast('已撤回邀请');load()}))}

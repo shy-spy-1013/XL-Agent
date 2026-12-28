@@ -3,6 +3,7 @@ import { REMOTE_METHOD_NAMES } from '@personal/event-bus/service'
 import {
   FRIEND_MODE_ENV,
   FRIEND_NAME_ENV,
+  FRIEND_OWNER_DEFAULT_MODEL_ID,
   FRIEND_OWNER_DEFAULT_ROUTE,
   FRIEND_OWNER_PROVIDER_ID,
   FRIENDS_ADMIN_URL_ENV,
@@ -11,8 +12,8 @@ import {
   type FriendModeBusPort,
   type FriendTurnReservation,
 } from '@personal/friend-mode'
-import type { ModelPriceInfo } from '@personal/cost-metering'
-import { MODEL_SELECTION_SETTING_KEY } from './policy-runtime.ts'
+import { deepseekOfficialPrice, type ModelPriceInfo } from '@personal/cost-metering'
+import { MODEL_SELECTION_SETTING_KEY, readModelSelection } from './policy-runtime.ts'
 import { ENGINE_HOME, getSessionSettingRecord, type EngineStore } from '@personal/persistence'
 
 function isAssistantSession(store: EngineStore, sessionId: string): boolean {
@@ -34,6 +35,7 @@ export function wireFriendMode(input: {
   getSpentCny(): number | null
   getLastActiveAt?(): number | null
   isOwnerModelSession?(sessionId: string): boolean
+  isOwnerModelProvider?(providerId: string): boolean
   isAllowedModelTarget?(rawTarget: string): boolean
   allowPrivateBaseUrl?: boolean
   env?: NodeJS.ProcessEnv
@@ -54,6 +56,7 @@ export function wireFriendMode(input: {
     isAssistantSession: (sessionId) => isAssistantSession(input.store, sessionId),
     getLastActiveAt: input.getLastActiveAt ?? (() => lastAssistantMessageTime(input.store)),
     ...(input.isOwnerModelSession === undefined ? {} : { isOwnerModelSession: input.isOwnerModelSession }),
+    ...(input.isOwnerModelProvider === undefined ? {} : { isOwnerModelProvider: input.isOwnerModelProvider }),
     ...(input.isAllowedModelTarget === undefined ? {} : { isAllowedModelTarget: input.isAllowedModelTarget }),
     ...(input.allowPrivateBaseUrl === undefined ? {} : { allowPrivateBaseUrl: input.allowPrivateBaseUrl }),
     getSpentCny: input.getSpentCny,
@@ -70,15 +73,21 @@ export interface FriendCostPort {
   getMonthlyBudgetStatus(nowMs?: number, resolvePriceOverride?: (providerId: string, modelId: string) => ModelPriceInfo): { spentCny: number } | null
 }
 
-/**
- * 朋友本月消耗主人的额度（元）：只计主人默认提供的 `deepseek` 官方通道；
- * 朋友自己新增的自定义 Provider（`providerId !== 'deepseek'`）按 0 折算、不消耗主人额度
- * （朋友的总账本与「费用」页仍按正常单价统计所有模型）。
- */
-export function friendReferenceSpentCny(cost: FriendCostPort): number | null {
-  const reference = (modelId: string): ModelPriceInfo => cost.resolveModelPricing(FRIEND_OWNER_PROVIDER_ID, /pro/iu.test(modelId) ? 'deepseek-v4-pro' : 'deepseek-flash')
+function hasPositivePrice(price: ModelPriceInfo): boolean {
+  if (price.source === 'plan' || price.source === 'unpriced') return false
+  if (price.source === 'per_image' && (price.perImageUsd ?? 0) > 0) return true
+  return price.currency === 'CNY'
+    ? (price.inputPerMtokCny ?? price.inputPerMtokUsd) > 0 || (price.outputPerMtokCny ?? price.outputPerMtokUsd) > 0
+    : price.inputPerMtokUsd > 0 || price.outputPerMtokUsd > 0
+}
+
+/** 仅确认使用朋友专用凭证的渠道免扣，历史或未知渠道按自身单价或 DeepSeek 参考价折算。 */
+export function friendReferenceSpentCny(cost: FriendCostPort, isFriendCustomProvider?: (providerId: string) => boolean): number | null {
+  // 同一次月账聚合内，每个渠道只查一次配置。下一次重新判断，以反映新增和删除。
+  const custom = new Map<string, boolean>()
   return cost.getMonthlyBudgetStatus(undefined, (providerId, modelId) => {
-    if (providerId !== FRIEND_OWNER_PROVIDER_ID) {
+    if (!custom.has(providerId)) custom.set(providerId, isFriendCustomProvider?.(providerId) === true)
+    if (custom.get(providerId)) {
       return {
         providerId,
         modelId,
@@ -93,24 +102,33 @@ export function friendReferenceSpentCny(cost: FriendCostPort): number | null {
       }
     }
     const own = cost.resolveModelPricing(providerId, modelId)
-    const ownPriced = own.inputPerMtokUsd > 0 || own.outputPerMtokUsd > 0 || (own.inputPerMtokCny ?? 0) > 0 || (own.outputPerMtokCny ?? 0) > 0
-    if (own.source === 'per_image' || ((own.source === 'official' || own.source === 'custom') && ownPriced)) return own
-    const ref = reference(modelId)
-    return ref.source === 'official' ? { ...ref, providerId, modelId } : own
+    if (hasPositivePrice(own)) return own
+    const referenceId = /pro/iu.test(modelId) ? 'deepseek-v4-pro' : FRIEND_OWNER_DEFAULT_MODEL_ID
+    const ref = cost.resolveModelPricing(FRIEND_OWNER_PROVIDER_ID, referenceId)
+    // 参考模型自身也可能被配置为包月或零价，最后使用内置价。
+    const price = hasPositivePrice(ref) ? ref : deepseekOfficialPrice(FRIEND_OWNER_PROVIDER_ID, referenceId) ?? ref
+    return { ...price, providerId, modelId }
   })?.spentCny ?? null
 }
 
 export const FRIEND_DEFAULT_ROUTE_ENV = 'AGENT_FRIEND_DEFAULT_ROUTE'
 
 /**
- * 朋友模式下、默认会话还没选过模型时要播种的路由：
- * 默认固定为 `deepseek/deepseek-flash`；若显式传了合法 `AGENT_FRIEND_DEFAULT_ROUTE`
- * 且不是被禁用的内置模型则沿用，否则回退 `deepseek/deepseek-flash`。
+ * 旧调用保留已选模型。提供校验时，将失效的历史选择迁回默认 Flash。
  */
-export function friendDefaultRouteToSeed(env: NodeJS.ProcessEnv, store: EngineStore, defaultSessionId: string): string | null {
+export function friendDefaultRouteToSeed(
+  env: NodeJS.ProcessEnv,
+  store: EngineStore,
+  sessionId: string,
+  isAllowedSelection?: (selection: { routeId: string; provider: string; model: string }) => boolean,
+): string | null {
   if (env[FRIEND_MODE_ENV] !== '1') return null
   try {
-    if (getSessionSettingRecord(store, defaultSessionId, MODEL_SELECTION_SETTING_KEY) !== undefined) return null
+    if (getSessionSettingRecord(store, sessionId, MODEL_SELECTION_SETTING_KEY) !== undefined) {
+      if (!isAllowedSelection) return null
+      const existing = readModelSelection(store, sessionId)
+      return existing && isAllowedSelection(existing) ? null : FRIEND_OWNER_DEFAULT_ROUTE
+    }
   } catch {
     return null
   }
@@ -119,7 +137,7 @@ export function friendDefaultRouteToSeed(env: NodeJS.ProcessEnv, store: EngineSt
     const slash = route.indexOf('/')
     const provider = route.slice(0, slash)
     const model = route.slice(slash + 1)
-    if (isFriendAllowedBuiltinModel(provider, model)) return route
+    if (isFriendAllowedBuiltinModel(provider, model) && (!isAllowedSelection || isAllowedSelection({ routeId: route, provider, model }))) return route
   }
   return FRIEND_OWNER_DEFAULT_ROUTE
 }

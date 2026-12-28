@@ -69,7 +69,13 @@ import { greetingForHour, readAssistantTheme, writeAssistantTheme, type Assistan
 import { shellIcon } from './icons.ts'
 import { useSessionFilesStore } from '../store/session-files-store.ts'
 import { FilePreviewPane } from './FilePreviewPane.tsx'
-import { FRIEND_QUOTA_EXCEEDED_MESSAGE, FRIEND_TURNS_EXCEEDED_MESSAGE, type FriendQuotaView } from '@personal/friend-mode/contract'
+import {
+  FRIEND_OWNER_PROVIDER_ID,
+  FRIEND_QUOTA_EXCEEDED_MESSAGE,
+  FRIEND_TURNS_EXCEEDED_MESSAGE,
+  isFriendCustomCredentialRef,
+  type FriendQuotaView,
+} from '@personal/friend-mode/contract'
 import { friendLogout, useFriendStore } from '../store/friend-store.ts'
 import { DockSearch, tabs, useRowLocation, type Destination, type DockTab } from './DockSearch.tsx'
 import { Clippings, Watches, useDockFeed } from './DockPanels.tsx'
@@ -1260,6 +1266,24 @@ function ChatTab(props: {
     && (props.pendingNewChat || props.activeSessionId === null || (chat.messages.length === 0 && chat.approvalNotices.length === 0 && queuedMessages.length === 0))
     && !turnRunning
 
+  // 首次加载结束时，输入框会从悬浮栏移到迎屏。只延续当前草稿上仍在进行的编辑。
+  const editing = useRef<{ key: string; start: number; end: number; direction: HTMLTextAreaElement['selectionDirection'] } | null>(null)
+  const bindComposer = useCallback((area: HTMLTextAreaElement | null) => {
+    const previous = textareaRef.current
+    textareaRef.current = area
+    if (!area) {
+      editing.current = props.hydrating && props.visible && previous && previous === document.activeElement
+        ? { key: draftKey, start: previous.selectionStart, end: previous.selectionEnd, direction: previous.selectionDirection }
+        : null
+      return
+    }
+    const selection = editing.current
+    editing.current = null
+    if (!selection || selection.key !== draftKey || !empty || !props.visible || area.disabled || document.activeElement !== document.body) return
+    area.focus({ preventScroll: true })
+    area.setSelectionRange(selection.start, selection.end, selection.direction)
+  }, [draftKey, empty, props.hydrating, props.visible])
+
   useLayoutEffect(() => {
     if (loadedKey !== draftKey) {
       const saved = readComposerDraft(draftKey)
@@ -1326,7 +1350,10 @@ function ChatTab(props: {
   const showModelGuide = needsAssistantModelGuidance({ catalog, providers, credentials })
   const { pendingRouteId } = props
   const selectedModel = resolveAssistantSelectedModel({ catalog, pendingRouteId })
-  const usingOwnerModel = selectedModel === null || selectedModel.provider === 'deepseek'
+  const selectedProviderEntry = selectedModel === null ? undefined : providers?.find((p) => p.id === selectedModel.provider)
+  const usingOwnerModel = selectedModel === null
+    || selectedModel.provider === FRIEND_OWNER_PROVIDER_ID
+    || (selectedProviderEntry !== undefined && !isFriendCustomCredentialRef(selectedProviderEntry.apiKeyEnv ?? ''))
   const quotaOver = friend && friendQuota?.tier === 'over' && usingOwnerModel
   const locked = props.archived || quotaOver
   const catalogProviders = catalog?.providers as
@@ -1863,7 +1890,7 @@ function ChatTab(props: {
           }}
         />
         <textarea
-          ref={textareaRef}
+          ref={bindComposer}
           data-testid="assistant-composer-input"
           aria-label="给晓灵的消息"
           rows={empty ? 2 : 1}
@@ -2089,6 +2116,12 @@ function OwnerAccountRow() {
   )
 }
 
+function formatFriendQuotaCny(amount: number): string {
+  if (!Number.isFinite(amount) || amount <= 0) return '¥0.00'
+  if (amount < 0.01) return '< ¥0.01'
+  return '¥' + amount.toFixed(2)
+}
+
 function FriendQuotaFooter() {
   const status = useFriendStore((state) => state.status)
   const quota = status?.quota ?? null
@@ -2118,7 +2151,7 @@ function FriendQuotaFooter() {
             <div className={`flex items-baseline justify-between text-xs a-text-2 ${capTurns === null ? '' : 'mt-1'}`}>
               <span>本月额度</span>
               <span data-testid="friend-quota-text" className="a-text">
-                {capTurns === null ? <b>¥{spent.toFixed(2)}</b> : `¥${spent.toFixed(2)}`} / ¥{cap.toFixed(0)}
+                {capTurns === null ? <b>{formatFriendQuotaCny(spent)}</b> : formatFriendQuotaCny(spent)} / ¥{cap.toFixed(0)}
               </span>
             </div>
           )}

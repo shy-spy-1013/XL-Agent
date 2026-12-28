@@ -16,7 +16,7 @@ export const FRIEND_QUOTA_CODE = 'bus/friend-quota-exceeded'
 export interface FriendBusGuardOptions {
   /** 该会话是不是晓灵会话（来源 = assistant）。 */
   isAssistantSession(sessionId: string): boolean
-  /** 该会话当前选用的是不是主人提供的默认模型通道（缺省 true = fail-closed 计入主人额度）。 */
+  /** 该会话是否使用主人付费渠道（缺省计入主人额度）。 */
   isOwnerModelSession?(sessionId: string): boolean
   /** 目标模型路由 / 别名是否允许在朋友版中使用（缺省对内置模型只放行 deepseek/deepseek-flash）。 */
   isAllowedModelTarget?(rawTarget: string): boolean
@@ -374,12 +374,9 @@ export function applyFriendBusGuard(bus: object, remoteMethods: readonly string[
       options.onDenied?.(endpoint)
       throw forbidden(endpoint, '默认提供的模型配置只读，不能修改')
     }
-    if (!isPlainRecord(rawInput)) return
-    if (rawInput.apiKeyEnv !== undefined) {
-      if (typeof rawInput.apiKeyEnv !== 'string' || !isFriendCustomCredentialRef(rawInput.apiKeyEnv)) {
-        options.onDenied?.(endpoint)
-        throw forbidden(endpoint, '朋友版自定义模型只能使用专用凭证标识')
-      }
+    if (!isPlainRecord(rawInput) || typeof rawInput.apiKeyEnv !== 'string' || !isFriendCustomCredentialRef(rawInput.apiKeyEnv)) {
+      options.onDenied?.(endpoint)
+      throw forbidden(endpoint, '朋友版自定义模型只能使用专用凭证标识')
     }
     const urlError = validateFriendProviderBaseUrl(rawInput.baseURL, options.allowPrivateBaseUrl === true)
     if (urlError !== null) {

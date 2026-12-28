@@ -18,8 +18,10 @@ export interface InstallFriendModeDeps {
   bus: FriendModeBusPort
   remoteMethods: readonly string[]
   isAssistantSession(sessionId: string): boolean
-  /** 该会话当前选用的是不是主人提供的默认模型通道（缺省 true = fail-closed）。 */
+  /** 该会话当前是否由主人付费（缺省 true）。 */
   isOwnerModelSession?(sessionId: string): boolean
+  /** 流式请求实际使用的渠道是否由主人付费，兼容未提供判定的旧调用。 */
+  isOwnerModelProvider?(providerId: string): boolean
   /** 目标模型路由 / 别名是否允许在朋友版中使用。 */
   isAllowedModelTarget?(rawTarget: string): boolean
   /** 是否允许自定义 Provider 使用内网 / 回环地址（测试 mock 用，生产默认 false）。 */
@@ -127,7 +129,7 @@ export function installFriendMode(deps: InstallFriendModeDeps): FriendModeHandle
   /**
    * 拦截全部模型调用：
    * 1. 内置通道只允许 `deepseek/deepseek-flash`，禁止绕过前端偷调 `deepseek-v4-pro`；
-   * 2. 主人提供的官方 `deepseek` 通道过月金额闸门（用完即停）；
+   * 2. 主人付费渠道过月金额闸门（用完即停）；
    * 3. 朋友自己添加的自定义 Provider 直接放行，不占用主人金额额度。
    */
   const off = deps.onLlmStream((options, next) => {
@@ -138,7 +140,8 @@ export function installFriendMode(deps: InstallFriendModeDeps): FriendModeHandle
       deps.log?.(`friend-mode: denied model ${provider}/${model}`)
       throw new RemoteError(FRIEND_FORBIDDEN_CODE as never, '朋友版只能使用默认提供的 DeepSeek Flash 或你自己添加的模型', { endpoint: 'llm/stream' } as never)
     }
-    const usesOwnerChannel = provider.length === 0 || isFriendOwnerProvider(provider)
+    const usesOwnerChannel = provider.length === 0 ||
+      (deps.isOwnerModelProvider ? deps.isOwnerModelProvider(provider) : isFriendOwnerProvider(provider))
     if (usesOwnerChannel) {
       const view = quota()
       if (view.capCny !== null && view.spentCny >= view.capCny) {

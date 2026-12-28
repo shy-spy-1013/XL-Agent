@@ -1,12 +1,10 @@
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join, resolve as resolvePath } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { FRIEND_OWNER_DEFAULT_ROUTE } from '@personal/friend-mode'
 import { createPasscodeVerifier, resolvePasscodeConfig } from '@personal/web-auth/passcode'
 import { createFriendsGateway } from './server.ts'
-
-const appRoot = resolve(import.meta.dirname, '../../..')
-const entry = process.env.FRIENDS_ENGINE_ENTRY ?? join(appRoot, 'apps/xiaoling/src/main.ts')
-const passcode = resolvePasscodeConfig(process.env)
 
 function readOptional(path: string | undefined): string | undefined {
   if (path === undefined || path.trim() === '') return undefined
@@ -46,64 +44,83 @@ function ownerEngine(): { ownerEngine?: { port: number; passcode: string } } {
   return { ownerEngine: { port, passcode } }
 }
 
-const SEARCH_KEY_ENV: Record<string, string> = { deepseek: 'DEEPSEEK_SEARCH_API_KEY', bocha: 'BOCHA_API_KEY', tavily: 'TAVILY_API_KEY' }
+const SEARCH_KEY_ENV = new Map([
+  ['deepseek', 'DEEPSEEK_SEARCH_API_KEY'],
+  ['bocha', 'BOCHA_API_KEY'],
+  ['tavily', 'TAVILY_API_KEY'],
+])
+const ALLOWED_ENGINE_ENV_KEYS = new Set([
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'XIAOLING_PUBLIC_BASE_URL',
+  'XIAOLING_STT_PROVIDER', 'XIAOLING_STT_BASE_URL', 'XIAOLING_STT_MODEL',
+  ...SEARCH_KEY_ENV.values(),
+])
 
-function extraEnv(): Record<string, string> {
-  const env: Record<string, string> = {}
-  for (const key of (process.env.FRIENDS_ENGINE_ENV_KEYS ?? '').split(',').map((item) => item.trim()).filter(Boolean)) {
-    const value = process.env[key]
-    // 主人自己的登录口令 / 节点令牌 / 网关配置一律不传给朋友引擎（防部署配错）。
-    if (/^(NODE_MESH_TOKEN|WEB_ACCESS_PASSCODE.*|FRIENDS_.*|NODE_OPTIONS|HOME|PATH)$/u.test(key)) continue
-    if (value !== undefined && /^[A-Z][A-Z0-9_]*$/u.test(key)) env[key] = value
+export function buildFriendExtraEnv(
+  env: NodeJS.ProcessEnv,
+  options: { readFile?: (path: string) => string | undefined; log?: (line: string) => void } = {},
+): Record<string, string> {
+  const extra: Record<string, string> = { AGENT_FRIEND_DEFAULT_ROUTE: FRIEND_OWNER_DEFAULT_ROUTE }
+  for (const key of (env.FRIENDS_ENGINE_ENV_KEYS ?? '').split(',').map((item) => item.trim()).filter(Boolean)) {
+    if (!ALLOWED_ENGINE_ENV_KEYS.has(key)) {
+      // 误填 KEY=value 时也不将值带入日志。
+      const name = /^[A-Za-z_][A-Za-z0-9_]*/u.exec(key)?.[0]
+      if (name) options.log?.('friends: 已拦截透传变量 ' + name)
+      continue
+    }
+    const value = env[key]
+    if (value !== undefined) extra[key] = value
   }
-  // 共享语音配置只通过子进程环境传递，不进入朋友目录。
+  // 共享语音配置独立注入，不进入朋友目录。
   for (const key of ['XIAOLING_STT_API_KEY', 'XIAOLING_STT_PROVIDER', 'XIAOLING_STT_BASE_URL', 'XIAOLING_STT_MODEL']) {
-    const value = process.env[key]
-    if (value?.trim()) env[key] = value
+    const value = env[key]
+    if (value?.trim()) extra[key] = value
   }
-  // 朋友引擎默认使用主人提供的官方 DeepSeek Flash；显式配了合法非 ARK 路由时透传。
-  const route = process.env.FRIENDS_DEFAULT_ROUTE?.trim()
-  if (route !== undefined && route !== '' && route.startsWith('deepseek/')) {
-    env.AGENT_FRIEND_DEFAULT_ROUTE = route === 'deepseek/deepseek-flash' ? route : 'deepseek/deepseek-flash'
-  } else {
-    env.AGENT_FRIEND_DEFAULT_ROUTE = 'deepseek/deepseek-flash'
-  }
-  const search = readOptional(process.env.FRIENDS_SEARCH_PROVIDER_FILE)
-  if (search !== undefined) {
+  const path = env.FRIENDS_SEARCH_PROVIDER_FILE
+  if (path?.trim()) {
     try {
-      const parsed = JSON.parse(search) as Record<string, unknown>
-      const provider = typeof parsed.provider === 'string' ? parsed.provider : ''
-      const value = parsed[`${provider}ApiKey`]
-      const envName = SEARCH_KEY_ENV[provider]
-      if (envName !== undefined && typeof value === 'string' && value.length > 0) env[envName] = value
+      const search = options.readFile?.(path)
+      if (search !== undefined) {
+        const parsed = JSON.parse(search) as Record<string, unknown>
+        const provider = typeof parsed.provider === 'string' ? parsed.provider : ''
+        const value = parsed[`${provider}ApiKey`]
+        const envName = SEARCH_KEY_ENV.get(provider)
+        if (envName && typeof value === 'string' && value.length > 0) extra[envName] = value
+      }
     } catch {
-      // 同上
+      // 搜索配置损坏时仍可使用环境内的搜索配置。
     }
   }
-  return env
+  return extra
 }
-const gateway = createFriendsGateway({
-  dataDir: process.env.FRIENDS_DATA_DIR ?? join(homedir(), 'envs', 'friends'),
-  port: Number(process.env.FRIENDS_PORT ?? 18800),
-  maxFriends: Number(process.env.FRIENDS_MAX ?? 8),
-  basePort: Number(process.env.FRIENDS_BASE_ENGINE_PORT ?? 19000),
-  ...(passcode === undefined ? {} : { ownerVerifier: createPasscodeVerifier(passcode) }),
-  ...(process.env.FRIENDS_DEEPSEEK_API_KEY === undefined ? {} : { apiKey: process.env.FRIENDS_DEEPSEEK_API_KEY }),
-  secureCookies: process.env.FRIENDS_SECURE_COOKIES === '1',
-  ...ownerEngine(),
-  seedFiles,
-  extraEnv,
-  launch: {
-    command: process.execPath,
-    args: (port) => ['--no-warnings', entry, '--port', String(port)],
-    env: () => ({}),
-  },
-  log: (line) => process.stderr.write(`${line}\n`),
-})
-const { port } = await gateway.listen()
-process.stdout.write(`friends: 朋友网关已启动 http://127.0.0.1:${String(port)}/（主人管理页 /admin）\n`)
-const stop = (): void => {
-  void gateway.close().then(() => process.exit(0))
+
+if (process.argv[1] !== undefined && resolvePath(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const appRoot = resolvePath(import.meta.dirname, '../../..')
+  const entry = process.env.FRIENDS_ENGINE_ENTRY ?? join(appRoot, 'apps/xiaoling/src/main.ts')
+  const passcode = resolvePasscodeConfig(process.env)
+  const log = (line: string) => process.stderr.write(`${line}\n`)
+  const gateway = createFriendsGateway({
+    dataDir: process.env.FRIENDS_DATA_DIR ?? join(homedir(), 'envs', 'friends'),
+    port: Number(process.env.FRIENDS_PORT ?? 18800),
+    maxFriends: Number(process.env.FRIENDS_MAX ?? 8),
+    basePort: Number(process.env.FRIENDS_BASE_ENGINE_PORT ?? 19000),
+    ...(passcode === undefined ? {} : { ownerVerifier: createPasscodeVerifier(passcode) }),
+    ...(process.env.FRIENDS_DEEPSEEK_API_KEY === undefined ? {} : { apiKey: process.env.FRIENDS_DEEPSEEK_API_KEY }),
+    secureCookies: process.env.FRIENDS_SECURE_COOKIES === '1',
+    ...ownerEngine(),
+    seedFiles,
+    extraEnv: () => buildFriendExtraEnv(process.env, { readFile: readOptional, log }),
+    launch: {
+      command: process.execPath,
+      args: (port) => ['--no-warnings', entry, '--port', String(port)],
+      env: () => ({}),
+    },
+    log,
+  })
+  const { port } = await gateway.listen()
+  process.stdout.write(`friends: 朋友网关已启动 http://127.0.0.1:${String(port)}/（主人管理页 /admin）\n`)
+  const stop = (): void => {
+    void gateway.close().then(() => process.exit(0))
+  }
+  process.once('SIGINT', stop)
+  process.once('SIGTERM', stop)
 }
-process.once('SIGINT', stop)
-process.once('SIGTERM', stop)

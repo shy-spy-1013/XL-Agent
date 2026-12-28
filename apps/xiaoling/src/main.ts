@@ -12,6 +12,7 @@ import { createCredentialAdminPort } from '@personal/runtime-core/credential-adm
 import { applyEnvFirstCredentials } from '@personal/runtime-core/credentials-wiring'
 import { friendDefaultRouteToSeed, friendReferenceSpentCny, lastAssistantMessageTime, wireFriendMode } from '@personal/runtime-core/friend-mode-wiring'
 import { memoryModelStreamFromContext } from '@personal/runtime-core/memory-model'
+import { ProviderRegistry } from '@personal/runtime-core/model-providers'
 import { createPersonalMemoryModelRunner, recordPersonalMemoryUsageToDomain } from '@personal/runtime-core/personal-memory-wiring'
 import {
   buildProviderRoutes,
@@ -29,7 +30,7 @@ import {
 } from '@personal/runtime-core/web-layers'
 import type { Context } from '@personal/runtime-core/composition'
 import { DocumentReaderService } from '../../../packages/core-services/document-reader/src/index.ts'
-import { FRIEND_MODE_ENV, FRIEND_OWNER_PROVIDER_ID } from '../../../packages/core-services/friend-mode/src/contract.ts'
+import { FRIEND_MODE_ENV, isFriendCustomProviderConfig, validateFriendProviderBaseUrl } from '../../../packages/core-services/friend-mode/src/index.ts'
 import { sessionDisplayTitleOf } from '../../../packages/core-services/event-bus/src/session-service.ts'
 import { composeXiaoling, ensureXiaolingMainSession, type XiaolingApp } from './compose.ts'
 import { seedBriefing } from './briefing.ts'
@@ -41,6 +42,35 @@ const binName = 'xiaoling'
 const PASSCODE_ENV_KEYS = ['WEB_ACCESS_PASSCODE', 'WEB_ACCESS_PASSCODE_HASH'] as const
 export const XIAOLING_HOME_ENV = 'XIAOLING_HOME'
 export const XIAOLING_DIST_INDEX = fileURLToPath(new URL('../../../xiaoling-web/dist/index.html', import.meta.url))
+
+/** 在加载凭证和模型路由之前，清除旧版复制进朋友目录的主人渠道和不安全地址。 */
+export function pruneFriendProviders(path: string, allowPrivateBaseUrl: boolean): void {
+  try {
+    const removed = new ProviderRegistry({ path }).pruneCustom((id, entry) =>
+      isFriendCustomProviderConfig(id, entry.apiKeyEnv) &&
+      (allowPrivateBaseUrl || validateFriendProviderBaseUrl(entry.baseURL, false) === null))
+    if (removed.length > 0) process.stderr.write(`friend-mode: 已清理旧模型渠道 ${removed.join(', ')}\n`)
+  } catch {
+    // 损坏文件保留原样，交给 readConfiguredProviders 回退内置渠道。
+    process.stderr.write('friend-mode: 无法清理旧模型配置，已保留原文件\n')
+  }
+}
+
+export function reconcileFriendRoutes(app: Pick<XiaolingApp, 'store' | 'runtime'>, defaultSessionId: string, env: NodeJS.ProcessEnv): void {
+  if (env[FRIEND_MODE_ENV] !== '1') return
+  const { mainSessionId } = ensureXiaolingMainSession(app.store)
+  for (const sid of new Set([mainSessionId, defaultSessionId])) {
+    if (sid === null) continue
+    const route = friendDefaultRouteToSeed(env, app.store, sid, (sel) => app.runtime.isAllowedFriendModelTarget(sel.routeId))
+    if (route === null) continue
+    try {
+      app.runtime.setModelSelection(sid, route)
+      process.stderr.write(`friend-mode: 会话 ${sid} 已切换至 ${route}\n`)
+    } catch {
+      process.stderr.write(`friend-mode: 会话 ${sid} 默认模型设置失败\n`)
+    }
+  }
+}
 
 /** 微信入站可能尚未写入对话。两边独立读取，任一失败仍可使用另一边的时间。 */
 export function xiaolingLastActiveAt(app: {
@@ -228,11 +258,15 @@ async function main(): Promise<number> {
   }
   const trustedHosts = [...new Set(parseTrustedHosts(process.env.WEB_TRUSTED_HOSTS))]
 
+  const friendMode = process.env[FRIEND_MODE_ENV] === '1'
+  const allowPrivateBaseUrl = process.env.WP4_STUB_MODE !== undefined
   const providersPath = join(home, 'providers.json')
+  if (friendMode) pruneFriendProviders(providersPath, allowPrivateBaseUrl)
   const keychain = createEngineKeychain()
   const configured = readConfiguredProviders({ path: providersPath })
   if (configured.error !== undefined) {
-    process.stderr.write(`${binName}: warning: 模型配置读取失败，退回内置 DeepSeek 路由：${configured.error}\n`)
+    const detail = friendMode ? '' : `：${configured.error}`
+    process.stderr.write(`${binName}: warning: 模型配置读取失败，退回内置 DeepSeek 路由${detail}\n`)
   }
   const hydrated = (await hydrateConfiguredProviderCredentials(configured.refs, { keychain })).hydrated
   const builtRoutes = configured.table === undefined ? undefined : buildProviderRoutes(configured.table)
@@ -240,7 +274,6 @@ async function main(): Promise<number> {
     process.stderr.write(`${binName}: ${line}\n`)
   }
 
-  const friendMode = process.env[FRIEND_MODE_ENV] === '1'
   let disposeFriendMode: ReturnType<typeof wireFriendMode>
   let startupModel = { provider: DEEPSEEK_PROVIDER, model: CHAT_DEFAULT_MODEL }
   let sharedDeepSeekKey: string | null = null
@@ -472,23 +505,18 @@ async function main(): Promise<number> {
       bus: app.bus as unknown as Parameters<typeof wireFriendMode>[0]['bus'],
       store: app.store,
       engineDir: home,
-      getSpentCny: () => friendReferenceSpentCny(app.runtime.costMetering),
+      getSpentCny: () => friendReferenceSpentCny(app.runtime.costMetering, (p) => app.runtime.isFriendCustomProvider(p)),
       getLastActiveAt: () => xiaolingLastActiveAt(app),
-      isOwnerModelSession: (sessionId) => app.runtime.effectiveSessionModel(sessionId).provider === FRIEND_OWNER_PROVIDER_ID,
+      isOwnerModelSession: (sid) => app.runtime.isFriendOwnerPaidProvider(app.runtime.effectiveSessionModel(sid).provider),
+      isOwnerModelProvider: (p) => app.runtime.isFriendOwnerPaidProvider(p),
       isAllowedModelTarget: (rawTarget) => app.runtime.isAllowedFriendModelTarget(rawTarget),
-      allowPrivateBaseUrl: process.env.WP4_STUB_MODE !== undefined,
+      allowPrivateBaseUrl,
       log: (line) => process.stderr.write(line.startsWith('friend-mode:') ? `${line}\n` : `${binName}: ${line}\n`),
     })
-    const friendRoute = friendDefaultRouteToSeed(process.env, app.store, String(handle.agent.id))
-    if (friendRoute !== null) {
-      try {
-        app.runtime.setModelSelection(String(handle.agent.id), friendRoute)
-      } catch (error) {
-        process.stderr.write(`${binName}: 朋友默认模型设置失败：${error instanceof Error ? error.message : String(error)}\n`)
-      }
+    if (friendMode) {
+      reconcileFriendRoutes(app, String(handle.agent.id), process.env)
+      app.assistantChannels.start()
     }
-
-    if (friendMode) app.assistantChannels.start()
     await seedBriefing(home, friendMode, app.assistantSchedule)
     app.assistantWatches.start()
     app.assistantSchedule.start()

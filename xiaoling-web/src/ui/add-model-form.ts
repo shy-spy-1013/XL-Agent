@@ -172,11 +172,11 @@ export function effectiveKeyRefOf(
   return credentialRefOf(seed)
 }
 
-/** 新建 Provider 的完整条目（免鉴权时省略 apiKeyEnv，避免凭空造一个未配置引用）。 */
-export function newProviderInputOf(values: AddModelValues, keyRef: string): ProviderInput {
+/** 朋友版用隔离引用识别自有模型，常规模式免鉴权时省略引用。 */
+export function newProviderInputOf(values: AddModelValues, keyRef: string, friendMode = false): ProviderInput {
   return {
     id: trimmed(values.providerId),
-    ...(values.secret.trim().length === 0 ? {} : { apiKeyEnv: keyRef }),
+    ...(friendMode || values.secret.trim().length > 0 ? { apiKeyEnv: keyRef } : {}),
     baseURL: trimmed(values.baseURL),
     api: values.protocol,
     models: [modelInputOf(values)],

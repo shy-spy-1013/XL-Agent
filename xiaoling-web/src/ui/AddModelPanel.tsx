@@ -455,14 +455,12 @@ export function AddModelPanel(props: AddModelPanelProps) {
       setLocalError(validation)
       return
     }
-    const ref = effectiveKeyRefOf(values, existing, friendMode)
-
     setPhase('provider')
     let saved = false
     if (values.mode === 'create') {
-      saved = await createProvider(newProviderInputOf(values, ref))
+      saved = await createProvider(newProviderInputOf(values, effectiveRef, friendMode))
     } else if (existing !== null) {
-      saved = await updateProvider(existing.id, existingProviderInputOf(existing, values, ref))
+      saved = await updateProvider(existing.id, existingProviderInputOf(existing, values, effectiveRef))
     }
     if (!saved) {
       const raw = useProviderStore.getState().notice?.text ?? 'Provider 保存失败'
@@ -480,12 +478,12 @@ export function AddModelPanel(props: AddModelPanelProps) {
     }
 
     // Provider 已落盘：从这里开始，重试只补凭证，不再重复创建。
-    setPendingRef(ref)
+    setPendingRef(effectiveRef)
     if (secret.trim().length === 0) {
       await refreshCatalogAfterSave(`${pendingLabel()} 已保存（未写凭证：按免鉴权 Provider 处理）`, false)
       return
     }
-    await writeCredentialStep(ref, secret)
+    await writeCredentialStep(effectiveRef, secret)
   }
 
   async function retryCatalog(): Promise<void> {

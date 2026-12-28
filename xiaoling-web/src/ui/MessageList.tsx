@@ -481,11 +481,18 @@ export function MessageList(props: {
     const prevHeight = lastScrollHeightRef.current
     const currHeight = element.scrollHeight
     lastScrollHeightRef.current = currHeight
-    if (assistantVariant && stickRef.current && prevHeight !== 0 && currHeight !== prevHeight) {
+    // 点击追问时，浏览器可能先滚回旧底部，再把滚动事件与引用栏增高合并到同一帧。
+    const visibleEnd = element.scrollTop + element.clientHeight
+    const atPreviousEnd = currHeight > prevHeight && Math.abs(prevHeight - visibleEnd) <= 1
+    if (assistantVariant && prevHeight > 0 && currHeight !== prevHeight && (stickRef.current || atPreviousEnd)) {
+      if (!stickRef.current) {
+        stickRef.current = true
+        setStick(true)
+      }
       element.scrollTop = currHeight
       return
     }
-    const distance = currHeight - element.scrollTop - element.clientHeight
+    const distance = currHeight - visibleEnd
     const next = distance <= BOTTOM_SLACK_PX
     if (stickRef.current !== next) {
       stickRef.current = next

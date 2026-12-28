@@ -32,6 +32,17 @@ export function isFriendCustomCredentialRef(ref: string): boolean {
   return FRIEND_CUSTOM_REF_PATTERN.test(ref.trim())
 }
 
+/** 自带渠道按专用凭证引用识别，服务商名称由朋友自行选择。 */
+export function isFriendCustomProviderConfig(providerId: string, apiKeyEnv?: string): boolean {
+  return providerId.trim() !== FRIEND_OWNER_PROVIDER_ID && typeof apiKeyEnv === 'string' && isFriendCustomCredentialRef(apiKeyEnv)
+}
+
+export function formatFriendCny(amount: number): string {
+  if (!Number.isFinite(amount) || amount <= 0) return '¥0.00'
+  if (amount < 0.01) return '< ¥0.01'
+  return '¥' + amount.toFixed(2)
+}
+
 /** 根据朋友自定义的 Provider id 生成隔离凭证引用名（总是落入 `FRIEND_CUSTOM_*` 命名空间）。 */
 export function friendCustomCredentialRef(providerId: string): string {
   const safe = providerId

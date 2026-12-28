@@ -498,7 +498,7 @@ export function createFriendsGateway(options: FriendsGatewayOptions): FriendsGat
     if (req.method === 'GET' && path === 'friends') {
       const friends = await friendViews()
       const total = friends.reduce((sum, f) => sum + Number(f.spentCny), 0)
-      return sendJson(res, 200, { ok: true, friends, seats: store.seatCount(), maxFriends, totalSpentCny: Math.round(total * 100) / 100 })
+      return sendJson(res, 200, { ok: true, friends, seats: store.seatCount(), maxFriends, totalSpentCny: Math.round(total * 1_000_000) / 1_000_000 })
     }
     if (req.method !== 'POST' || !sameOrigin(req)) return sendJson(res, 403, { ok: false, message: '请求来源不对，请刷新页面再试' })
     const body = await readJson(req)

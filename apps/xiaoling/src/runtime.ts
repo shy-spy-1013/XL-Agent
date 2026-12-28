@@ -57,7 +57,14 @@ import {
   VisionFallbackRegistry,
   type ModelVisionMode,
 } from '../../../packages/core-services/document-reader/src/index.ts'
-import { FRIEND_OWNER_PROVIDER_ID, isFriendAllowedBuiltinModel, isFriendCustomCredentialRef } from '../../../packages/core-services/friend-mode/src/contract.ts'
+import {
+  FRIEND_OWNER_DEFAULT_MODEL_ID,
+  FRIEND_OWNER_DEFAULT_ROUTE,
+  FRIEND_OWNER_PROVIDER_ID,
+  isFriendAllowedBuiltinModel,
+  isFriendCustomCredentialRef,
+  isFriendCustomProviderConfig,
+} from '../../../packages/core-services/friend-mode/src/contract.ts'
 import { sessionDisplayTitleOf } from '../../../packages/core-services/event-bus/src/session-service.ts'
 import {
   asGuardrailConfig,
@@ -570,7 +577,7 @@ export class XiaolingRuntime {
       // 已投影的请求只重入下游钩子。每次独立预占、限速和结算，失败帧的 usage 也单独入账。
       const stream = this.meteredStream(request, step ? () => {
         // 朋友自带模型转到主人通道时，原始输入没有占用主人轮次。每轮只补占一次。
-        if (this.options.friendMode && options.provider !== FRIEND_OWNER_PROVIDER_ID && request.provider === FRIEND_OWNER_PROVIDER_ID) {
+        if (this.options.friendMode && this.isFriendCustomProvider(options.provider) && !this.isFriendCustomProvider(request.provider)) {
           const sid = String(options.sessionId)
           const session = this.sessionOf(sid)
           const turn = this.currentTurnOf(sid)
@@ -862,7 +869,8 @@ export class XiaolingRuntime {
     } catch (error) {
       if (!this.providerConfigWarned) {
         this.providerConfigWarned = true
-        process.stderr.write(`[xiaoling] 模型配置读取失败，退回内置清单：${error instanceof Error ? error.message : String(error)}\n`)
+        const detail = this.options.friendMode ? '' : `：${error instanceof Error ? error.message : String(error)}`
+        process.stderr.write(`[xiaoling] 模型配置读取失败，退回内置清单${detail}\n`)
       }
       return BUILTIN_PROVIDERS
     }
@@ -906,6 +914,15 @@ export class XiaolingRuntime {
     return this.implicitModel()
   }
 
+  isFriendCustomProvider(providerId: string): boolean {
+    const table = this.safeProviderTable()
+    return isFriendCustomProviderConfig(providerId, table[providerId]?.apiKeyEnv)
+  }
+
+  isFriendOwnerPaidProvider(providerId: string): boolean {
+    return !this.isFriendCustomProvider(providerId)
+  }
+
   isAllowedFriendModelTarget(rawTarget: string): boolean {
     const target = parseModelTarget(rawTarget, {
       providers: this.safeProviderTable(),
@@ -913,7 +930,9 @@ export class XiaolingRuntime {
       implicit: this.implicitModel(),
     })
     if (!target.ok) return false
-    return isFriendAllowedBuiltinModel(target.value.provider, target.value.model)
+    const { provider, model } = target.value
+    if (provider === FRIEND_OWNER_PROVIDER_ID) return model === FRIEND_OWNER_DEFAULT_MODEL_ID
+    return this.isFriendCustomProvider(provider)
   }
 
   setModelSelection(
@@ -922,7 +941,8 @@ export class XiaolingRuntime {
     rawMode?: string,
   ): { selection: PersistedModelSelection; changed: boolean; activeRunUnchanged: boolean } {
     const target = parseModelTarget(rawTarget, {
-      providers: this.modelProviders.table(),
+      // 朋友恢复内置 Flash 不依赖可能已损坏的自定义配置。
+      providers: this.options.friendMode && rawTarget === FRIEND_OWNER_DEFAULT_ROUTE ? BUILTIN_PROVIDERS : this.modelProviders.table(),
       routes: this.modelRoutes,
       implicit: this.implicitModel(),
     })

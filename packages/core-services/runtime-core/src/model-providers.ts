@@ -89,6 +89,19 @@ export class ProviderRegistry {
     return Object.freeze(table)
   }
 
+  /** 一次筛除不再允许的自定义渠道，内容不变时不重写文件。 */
+  pruneCustom(keep: (id: string, entry: ModelProviderConfig) => boolean): string[] {
+    const custom = { ...this.readCustom() }
+    const removed: string[] = []
+    for (const [id, entry] of Object.entries(custom)) {
+      if (keep(id, entry)) continue
+      delete custom[id]
+      removed.push(id)
+    }
+    if (removed.length > 0) this.write(custom)
+    return removed
+  }
+
   /** 内置 + 自定义（自定义不得覆盖内置 id）。 */
   table(): ModelProviderTable {
     const custom = this.readCustom()

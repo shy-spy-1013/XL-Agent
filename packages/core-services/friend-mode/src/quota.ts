@@ -43,7 +43,7 @@ export interface FriendLimits {
 }
 
 export function buildQuotaView(spentCny: number, limits: FriendLimits, usedTurns: number, nowMs: number): FriendQuotaView {
-  const spent = Number.isFinite(spentCny) && spentCny > 0 ? Math.round(spentCny * 100) / 100 : 0
+  const spent = Number.isFinite(spentCny) && spentCny > 0 ? Math.round(spentCny * 1_000_000) / 1_000_000 : 0
   const used = Number.isFinite(usedTurns) && usedTurns > 0 ? Math.floor(usedTurns) : 0
   return {
     capCny: limits.capCny,
